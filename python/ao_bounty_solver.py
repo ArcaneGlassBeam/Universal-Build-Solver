@@ -471,6 +471,7 @@ class Ask:
     force: list = field(default_factory=list)                           # one set of shareIds per forced item
     ban: set = field(default_factory=set)
     tier: int = 5
+    ties: bool = False                                                  # keep all that EP could want, even under a maximum
 
     @property
     def atlantean(self):
@@ -495,7 +496,7 @@ class Ask:
         less |= {"Insanity", "Drawback"}
         if self.warded: more.add("Warding")
         for s, w in eng.ep_exact.items():                       # ties are broken by EP where that is free
-            if s not in more | less: (more if w > 0 else less).add(s)
+            if self.ties and w or s not in more | less: (more if w > 0 else less).add(s)
         return more, less
 
 
@@ -1187,6 +1188,11 @@ def best_build(eng, ask, seconds=600, say=lambda text: None):
             split, bound = True, min(bound, seen)
     if set(ask.goal) != {"EP"}:                                 # of the builds that tie, take the most EP
         ties, most = [(build, value)], math.inf                 # most: no tie has more EP than this
+        # With a maximum on a stat, the columns lack what only adds more of it. EP could want just that.
+        every = replace(ask, ties=True)
+        if every.senses(eng) != ask.senses(eng):
+            ask, cols = every, columns(eng, every)
+            relaxed = pooled(eng, ask, cols, whole=False)
         if split or ask.atlantean:
             liked = pooled(eng, ask, cols, seconds=max(5, min(60, left())), tie=value)
             if liked: most = liked[0]
