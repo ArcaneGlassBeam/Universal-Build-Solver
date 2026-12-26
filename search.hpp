@@ -1205,6 +1205,7 @@ private:
     /// Sets of pieces with the same total have the same jewels to choose from, so one of them is enough.
     void sum_up() {
         std::mt19937_64 rng(20250607); Sum mix[MAXD];
+        barren.clear();                                     // the picky sums below depend on what is on the shortlist
         auto draw = [&] { Sum x = rng(); return x << 64 | rng(); };
         for (auto& x : mix) x = draw() | 1;
         const Sum flat[2] = {draw() | 1, draw() | 1};
@@ -1257,13 +1258,20 @@ private:
         Table way_loss[6]; std::vector<uint8_t, Aligned<uint8_t>> way_count[6]; std::vector<int> way_fits[6];
         int index = 0;                                      // which worker this is, from 0
         long ticks = 0, beats = 0, leaf_runs = 0, patience = 0, accepts = 0;                        // accepts: sets of pieces that had a chance
-        struct Mix { size_t operator()(Sum x) const { return size_t(x >> 64); } };
-        std::unordered_map<Sum, double, Mix> barren;        // sums that no jewels can bring to this goal
         std::unique_ptr<Lanes> lanes;
         Table V, best; std::vector<std::pair<double, int>> order; std::vector<int> id, group;          // the accessories being tried, best first
         Table JV, Jtop; std::vector<std::pair<double, int>> kinds; std::vector<int> used, count, have; std::vector<Way> ways[6];   // the same for the jewels
     };
 
+    struct Mix { size_t operator()(Sum x) const { return size_t(x >> 64); } };
+    /// Sums that no jewels can bring to this goal. The workers share them, because some take millions of steps to find out.
+    struct Barren {
+        struct alignas(64) Part { std::mutex lock; std::unordered_map<Sum, double, Mix> sums; } parts[64];
+        Part& part(const Sum& s) { return parts[Mix{}(s) >> 7 & 63]; }
+        bool has(const Sum& s, double goal) { auto& p = part(s); std::lock_guard l(p.lock); auto at = p.sums.find(s); return at != p.sums.end() && at->second <= goal; }
+        void add(const Sum& s, double goal) { auto& p = part(s); std::lock_guard l(p.lock); auto [at, fresh] = p.sums.try_emplace(s, goal); if (!fresh) at->second = std::min(at->second, goal); }
+        void clear() { for (auto& p : parts) p.sums.clear(); }
+    } barren;
     std::deque<Node> queue; std::condition_variable wake; int busy = 0; std::atomic<int> waiting{0};
 
     bool compatible(const Picked& nd, const Cand& c) const {
@@ -1727,7 +1735,7 @@ private:
             total += sums[nd.piece[i]]; filled &= nd.filled[i];
             if (!nd.filled[i]) total += picky_sums[nd.piece[i]]; else for (int j : nd.fill[i]) total += jewel_sums[j];
         }
-        if (auto at = wk.barren.find(total); at != wk.barren.end() && at->second <= need.load(std::memory_order_relaxed)) return;
+        if (barren.has(total, need.load(std::memory_order_relaxed))) return;
         stats.leaves.fetch_add(1, std::memory_order_relaxed);
         int keep[BLOCKS]; std::copy(nd.left, nd.left + BLOCKS, keep); std::fill(nd.left, nd.left + BLOCKS, 0);
         alignas(64) double before_caps[MAXD]; std::copy(nd.base, nd.base + MAXD, before_caps);
@@ -1765,7 +1773,7 @@ private:
                     else if (hope) { wk.accepts++; wk.patience = patience; fill_slots(nd, wk, bd, lane, listed); }
                 }
             }
-            if (wk.accepts == before && !stop.load(std::memory_order_relaxed)) wk.barren[total] = goal_now;
+            if (wk.accepts == before && !stop.load(std::memory_order_relaxed)) barren.add(total, goal_now);
         }
         std::copy(keep, keep + BLOCKS, nd.left); std::copy(before_caps, before_caps + MAXD, nd.base);
         if (first) nd.exact = false;
@@ -2405,7 +2413,7 @@ private:
                 for (int p = 0; p < P; p += 8) store(a + p, load(a + p) - all(lost) * load(&L.row[c][p]));
             return *std::min_element(a, a + P) - bar;
         };
-        std::unordered_map<Sum, char, Worker::Mix> seen;
+        std::unordered_map<Sum, char, Mix> seen;
         constexpr int MOVES = 300000, EVERY = 256; constexpr double HOT = 0.3, COLD = 0.03;
         while (n && !stop.load(std::memory_order_relaxed)) {
             int id[6]; Picked first;
