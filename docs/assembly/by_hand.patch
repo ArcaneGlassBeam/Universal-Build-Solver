@@ -1,0 +1,59 @@
+Both loops of `find` in hand-written AVX-512 assembly, for comparison only. The solver does not use it.
+It gives the same answers and saves about 1% on the hardest part of the long example: see "Assembly by hand" in the README.
+Try it with: patch -p1 < docs/assembly/by_hand.patch && make
+
+--- a/search.hpp
++++ b/search.hpp
+@@ -1642,15 +1642,43 @@
+             const float *V16 = wk.V16.data(), *tops = wk.tops.data();
+             unsigned in = 0xffffu << from % 16 & 0xffffu;
+             for (int g = from / 16 * 16;; g += 16, in = 0xffffu) {
+-                for (; g < int(length); g += 16, in = 0xffffu)
+-                    if (const unsigned low = below16(tops + g, least); !low) break;
+-                    else if (low & 1) return n;             // sorted by lane 0: the rest are no better
+-                if (g >= int(length)) return n;
+-                for (int q = 0; q < P; q++) {
+-                    const int p = order[q];
+-                    if (in &= ~below16(V16 + size_t(p) * length + g, least[p]); in) continue;
+-                    for (int i = q; i > 0; i--) order[i] = order[i - 1];
+-                    order[0] = p; break;
++                {                                           // 16 pieces per round, until some lane lets one through
++                    const float *at = tops + g; const float* const stop_at = tops + length; unsigned low = 1;
++                    if (at < stop_at) __asm__(
++                        "vmovaps %[least], %%zmm16\n"
++                        ".p2align 5\n"
++                        "1: vcmpps $0x1e, (%[at]), %%zmm16, %%k1\n"        // least > top, one bit per lane
++                        "kmovw %%k1, %k[low]\n"
++                        "testl %k[low], %k[low]\n"
++                        "jz 2f\n"                                          // no lane says no: look closer
++                        "testb $1, %b[low]\n"
++                        "jnz 2f\n"                                         // lane 0 says no: nothing further on is better
++                        "addq $64, %[at]\n"
++                        "cmpq %[stop_at], %[at]\n"
++                        "jb 1b\n"
++                        "2:\n"
++                        : [at] "+r"(at), [low] "=&q"(low) : [stop_at] "r"(stop_at), [least] "m"(*(const float (*)[16])least) : "xmm16", "k1", "cc", "memory");
++                    if (at >= stop_at || low) return n;
++                    if (const int next = int(at - tops); next != g) g = next, in = 0xffffu;
++                }
++                {                                           // the lanes one after another, all 16 pieces in a mask
++                    long q = 0, p = 0, t; const float* const base = V16 + g; const long apart = long(length) * 4;
++                    __asm__(
++                        "kmovw %k[in], %%k1\n"
++                        ".p2align 5\n"
++                        "1: movslq (%[order],%[q],4), %[p]\n"
++                        "movq %[p], %[t]\n"
++                        "imulq %[apart], %[t]\n"
++                        "vmovaps (%[base],%[t]), %%zmm17\n"
++                        "vcmpps $0x1d, (%[least],%[p],4)%{1to16%}, %%zmm17, %%k1%{%%k1%}\n"   // still in, and not below the least
++                        "kortestw %%k1, %%k1\n"
++                        "jz 2f\n"
++                        "incq %[q]\n"
++                        "cmpq $16, %[q]\n"
++                        "jne 1b\n"
++                        "2: kmovw %%k1, %k[in]\n"
++                        : [in] "+r"(in), [q] "+r"(q), [p] "=&r"(p), [t] "=&r"(t) : [order] "r"(order), [apart] "r"(apart), [base] "r"(base), [least] "r"(least) : "xmm17", "k1", "cc", "memory");
++                    if (!in) { for (long i = q; i > 0; i--) order[i] = order[i - 1]; order[0] = int(p); }
+                 }
+                 for (; in; in &= in - 1)
+                     if (const int k = g + std::countr_zero(in); k < n && passes(L, a, &wk.V[size_t(k) * P], zero, bar_now())) return k;

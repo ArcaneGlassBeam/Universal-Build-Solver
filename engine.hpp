@@ -700,7 +700,8 @@ inline void Engine::load(const std::string& blob) {
         it.type = type == "Arcanium" ? ARCANIUM : type == "Strength" ? STRENGTH : type == "Spirit" ? SPIRIT : NORMAL;
         const std::string& eq = equip.at(bits(2, 4));
         it.kind = eq == "Chestpiece" ? CHEST : eq == "Leggings" || eq == "Legging" || eq == "Boots" ? LEGS : eq == "Shield" ? SHIELD : ACC;
-        it.sockets = int(bits(6, 3)); it.min_level = min_levels.at(bits(9, 4)); it.max_level = max_levels.at(bits(13, 5));
+        it.sockets = it.kind == SHIELD ? 0 : int(bits(6, 3));    // a jewel in a shield only changes its color, though the data gives it a socket
+        it.min_level = min_levels.at(bits(9, 4)); it.max_level = max_levels.at(bits(13, 5));
         for (auto& v : valid_sets.at(bits(18, 3))) {
             for (size_t k = 0; k < mods.size(); k++) if (mods[k].name == v) it.valid.push_back(int(k));
             for (size_t k = 0; k < factions.size(); k++) if (factions[k].name == v) it.valid.push_back(100 + int(k));

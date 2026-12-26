@@ -172,7 +172,9 @@ def load_site(blob):
         items.append(dict(
             name=item_names[i], shareId=struct.unpack_from("<H", part["shareIds"], 2 * i)[0],
             statType=table["statType"][part["statTypes"][i >> 2] >> (i & 3) * 2 & 3],
-            equipType=table["equipType"][bits(2, 4)], jewelSlots=bits(6, 3),
+            equipType=table["equipType"][bits(2, 4)],
+            # a jewel in a shield only changes its color, though the data gives it a socket
+            jewelSlots=0 if table["equipType"][bits(2, 4)] == "Shield" else bits(6, 3),
             minLevel=table["minLevel"][bits(9, 4)], maxLevel=table["maxLevel"][bits(13, 5)],
             validModifiers=table["validModifiers"][bits(18, 3)], stats=stat_sets[bits(21, 9)],
             template=bool(bits(30, 2)), **extra.get(i, {})))
