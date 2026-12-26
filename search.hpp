@@ -2562,8 +2562,10 @@ inline Answer best_build(const Engine& eng, const Ask& ask, double seconds, int 
     auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
     Units g = goal_units(eng, ask);
     auto text = [](const char* f, double v) { char b[200]; std::snprintf(b, sizeof b, f, v); return std::string(b); };
-    Search s(eng, ask, false, threads, end, g);
     Answer a;
+    for (auto [stat, least] : ask.low.v)                    // a minimum above the maximum. With EP the search could take very long to notice
+        if (auto* most = ask.high.find(stat); most && (stat == EP ? least >= *most : least > *most)) { a.proven = true; return a; }
+    Search s(eng, ask, false, threads, end, g);
     if (!s.ceiling()) { a.proven = true; return a; }
     say(text("  nothing can beat %.2f", s.bound / g.per));
     const auto began = Clock::now();
