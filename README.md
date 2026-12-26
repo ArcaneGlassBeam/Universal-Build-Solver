@@ -337,6 +337,8 @@ Reading such listings led to four changes. The instructions themselves were alre
 
 Together with smaller changes, such as loading pieces into the cache shortly before they are needed, they took the hardest part of the long example from 10.2 to 4.5 seconds on one thread, and the whole example from 1 minute 43 seconds to about 40 seconds. Both versions were timed with the corrected rule for shields.
 
+**One list for all threads.** Some sets of pieces take millions of steps before it is clear that no jewels complete them. The search keeps a list of these, but each thread used to have its own, so several threads could repeat the same expensive case. In one search (`--set Haste=60 --max Haste=60 --shields --class-gear --drawback 10`) more threads therefore made the proof slower. It took 26 to 27 seconds with two threads, and more than 90 with eight. Now all threads [share one list](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/241bcd93ec1a/search.hpp#L1267-L1274), and eight threads need 10 to 11 seconds (three runs each, without the check of ties on EP). The time of the long example did not change.
+
 ### Assembly by hand
 
 Whether hand-written assembly beats the compiler was tested on both loops of [`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1637-L1658) ([`docs/assembly/by_hand.patch`](docs/assembly/by_hand.patch)). The listing does leave something to improve. For every lane the compiler computes the same `andn` twice, and it moves each mask from a mask register to a general one. The hand-written version narrows the set of 16 pieces inside the mask register with a masked `vcmpps`. It needs 9 instructions instead of 13 for 16 pieces in the first loop, and 10 instead of 12 per lane in the second.
@@ -386,6 +388,8 @@ A longer run of three and a half hours then looked for false proofs in particula
 | HiGHS, a general solver for integer programs, asked for anything better than the C++ answer | 38 answers confirmed, 18 undecided after 2 to 8 minutes, none refuted |
 
 The run did reveal two gaps in the output, which are closed. Neither version said so when the time ran out before all ties on EP were checked, or before a ceiling under "Drop one rule" was final. And with a minimum for EP above its maximum, the C++ version searched until its time ran out, where it now reports at once that no build exists.
+
+The tests were repeated after the threads began to share a list, with 14,280 further brute-force answers and none wrong. That round found a mistake in the Python version. Under a maximum on a stat, it could miss the build with the most EP among those with the same goal, without saying so. The goal itself and its proof were not affected. Of 41 searches designed to trigger the mistake, one did, by 63 EP. With the [correction](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/b4084bbdb205/python/ao_bounty_solver.py#L1191-L1195) none does.
 
 ## Files
 
