@@ -375,6 +375,18 @@ A fast wrong answer is worthless, so every version went through brute force on t
 
 Neither the brute force nor the Python version could have caught the jewels in shields, because all of them read the same data. That mistake was found by a person reading a build. After the correction, 14 of the 19 test searches have a different answer, namely those where shields are allowed or priced, and all checks were repeated. Brute force confirmed 4,581 answers and refuted none. Of 20 random searches on the full item list, Python and C++ agree completely on 14. In the other six Python's result is weaker, with a higher ceiling or no proof within its minute, and none contradicts the C++ version.
 
+A longer run of three and a half hours then looked for false proofs in particular. It found none:
+
+| Check | Result |
+|---|---|
+| Stats, EP and class of 3 million random builds, scored by the site's own code and by the solver | Identical |
+| Brute force on small random problems | 30,242 answers right. Two searches hit the test's limit of 30 seconds and were right with more time |
+| A separate program, not included here, that attacks proven answers on the full item list, among other things by climbing from random builds and by solving the problem in parts | 468 answers attacked, none refuted |
+| 56 new random searches with both the C++ and the Python version | 42 agree completely. In the other 14 Python never found a better build |
+| HiGHS, a general solver for integer programs, asked for anything better than the C++ answer | 38 answers confirmed, 18 undecided after 2 to 8 minutes, none refuted |
+
+The run did reveal two gaps in the output, which are closed. Neither version said so when the time ran out before all ties on EP were checked, or before a ceiling under "Drop one rule" was final. And with a minimum for EP above its maximum, the C++ version searched until its time ran out, where it now reports at once that no build exists.
+
 ## Files
 
 | File | What it is |
@@ -409,3 +421,4 @@ This runs the 19 searches in `tests/searches.json` and checks the answers, then 
 - The answers are only as right as the site's data and formulas. The site is not affiliated with this project, and its item data is not included here.
 - Many builds tie, so two runs can show different items with the same numbers.
 - "Best found, not proven" means that the time ran out. The line also says how much better a build could still be.
+- A proof covers the goal. If the time runs out while builds that tie are compared on EP, a note says that one of them could still have more EP.
