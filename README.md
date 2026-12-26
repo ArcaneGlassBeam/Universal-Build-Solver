@@ -1,6 +1,6 @@
 # Universal Build Solver
 
-Finds the best possible gear build for the Roblox game Arcane Odyssey under any rules you set, and proves that nothing beats it. It uses the item data and stat formulas of the gear builder at [ao-gear.pages.dev](https://ao-gear.pages.dev), and every answer comes with a link that opens the build there.
+Finds the best possible gear build for the Roblox game Arcane Odyssey under any rules the user sets, and proves that nothing beats it. Currently uses the item data and stat formulas of the gear builder at [ao-gear.pages.dev](https://ao-gear.pages.dev), and every answer comes with a link that opens the build there.
 
 ```
 $ ./ao_solver --goal Power --min Defense=1000 Dexterity=200 Size=200 EP=1100
@@ -27,12 +27,12 @@ What that means for other computers:
 
 - **Any 64-bit Intel or AMD PC with Linux** gives the same answers. The memory layout and the block sizes were picked for the processor above, so the speed will differ.
 - **Without AVX-512** (Intel Core since the 12th generation, AMD before Zen 4) the same code runs on AVX2 and takes about 1.5 times as long.
-- **More cores help** on hard searches. It uses all threads unless you say `--threads N`.
-- **Windows, macOS and ARM are untested.** It starts `curl` and finds its own folder the Linux way. WSL 2 on Windows should do, but nobody has tried.
+- **More cores help** on hard searches. It uses all threads unless said otherwise `--threads N`.
+- **Windows, macOS and ARM are untested.** It starts `curl` and finds its own folder the Linux way. WSL 2 on Windows should do, but no tests have been run.
 
 ### Install
 
-You need `g++` 14 or newer (or a recent `clang++`), `make`, zlib and `curl`. Python 3 is only for the tests.
+Needs `g++` 14 or newer (or a recent `clang++`), `make`, zlib and `curl`. Python 3 is only for the tests.
 
 ```bash
 sudo pacman -S --needed base-devel zlib curl              # Arch
@@ -50,7 +50,7 @@ The first run downloads the site's public item data and saves it next to the pro
 
 `make` builds for the processor it runs on. For a program that also runs on other PCs, use `make CXXFLAGS="-O3 -march=x86-64-v3"`. That needs AVX2, which nearly every PC since 2015 has.
 
-### What you can ask
+### What can be asked
 
 | Option | What it does |
 |---|---|
@@ -62,13 +62,14 @@ The first run downloads the site's public item data and saves it next to the pro
 | `--magic fire`, `--style boxing` | Your own magics and styles. Left out, it picks the best |
 | `--insanity 2`, `--drawback 10`, `--warded` | Allow some insanity or drawback; let warding cancel insanity |
 | `--force NAME`, `--ban NAME` | Items that must or must not be used |
-| `--tier Grand` | Best jewel tier you can get |
+| `--tier Grand` | Best jewel tier |
 | `--time 900` | Seconds to spend before settling for the best build so far (default 600) |
 | `--curve` | How the goal's ceiling falls as the EP rule gets stricter |
 
 `./ao_solver --help` lists everything. Without options it solves the bounty it was first written for.
 
-An example with a lot of rules at once, which is about as hard as it gets:
+An example with a lot of rules at once, put forward by aledeph in the Vetex Games discord server which is about as hard as it gets:
+150 Power 800 Defense 150 Size 100 Haste 150 Dexterity 100 Range 100 Regen 50 Pierce with 2 Insanity, Class Items and Shields allowed
 
 ```
 $ ./ao_solver --goal Power --min Defense=800 Size=150 Haste=100 Dexterity=150 Range=100 Regeneration=100 Pierce=50 --insanity 2 --class-gear --shields
@@ -104,9 +105,9 @@ The target starts at the ceiling and drops until a build reaches it, so the firs
 
 The first half needs only a witness, and the link opens it. The second half is a statement about every build. There are finitely many, so in principle a proof by exhaustion settles it.
 
-### Why plain exhaustion is hopeless
+### Plain exhaustion
 
-Count two builds as different when an item, its level, its modifier, its enchant or one of its jewels differs, and ignore the order of accessories and of jewels within an item. Then the number of builds, before any rule on stats, is:
+The naive approach to this combinatorics problem would simply be a Proof by Exhaustion, but for reasons explained here, this is simply hopeless. Count two builds as different when an item, its level, its modifier, its enchant or one of its jewels differs, and ignore the order of accessories and of jewels within an item. Then the number of builds, before any rule on stats, is:
 
 | | All levels and jewel tiers | Highest level and Perfect jewels only |
 |---|---|---|
@@ -134,7 +135,7 @@ Working out $U(\lambda)$ takes one pass over the pieces, not over their combinat
 - no chest piece is worth more than 81.81, and no leg piece more than 69.41,
 - the best amulet is worth 70.60, and no other accessory more than 69.41.
 
-You can wear one amulet, so a build is worth at most 81.81 + 69.41 + 70.60 + 69.41 + 69.41 = 360.64. The rules cost 0.0993 · 1000 + 0.303 · 200 + 0.303 · 200 + 0.0346 · 1100 = 258.56. So every build that meets the rules has Power ≤ 102.08. That is one pass over 582,274 pieces, and a statement about all $10^{81}$ builds. The best one turns out to have 101.3.
+The player can wear one amulet, so a build is worth at most 81.81 + 69.41 + 70.60 + 69.41 + 69.41 = 360.64. The rules cost 0.0993 · 1000 + 0.303 · 200 + 0.303 · 200 + 0.0346 · 1100 = 258.56. So every build that meets the rules has Power ≤ 102.08. That is one pass over 582,274 pieces, and a statement about all $10^{81}$ builds. The best one turns out to have 101.3.
 
 **The sieve.** If a build must contain the piece $p$, replace the maximum for its slot by $v(p)$. The ceiling drops by exactly the difference. If it drops below the target, no build with $p$ reaches the target, and $p$ is out for good. At the prices above and a target of 101.3, that leaves 120 of the 582,274 pieces.
 
@@ -148,7 +149,7 @@ So this is exhaustion after all, but over about 220,000 cases with prices of the
 
 - **The site's numbers.** The claim is about the site's data and formulas. If the game behaves differently, the proof says nothing about the game.
 - **Rounding.** The site rounds each item's stats down to 0.1, so unrounded stats give a ceiling on what it shows. Where less is better, such as with a maximum, the ceiling allows for the 0.1 per item. The solver itself calculates in floating point, with margins far larger than the error that can build up, always in the safe direction. It is not formal interval arithmetic.
-- **The program.** It prints no certificate, and no proof assistant has checked it. You have to trust the code, the compiler and the processor. The reasons to trust it are in the tests: on thousands of small random problems, where plain exhaustion is possible, both give the same answer. So does the Python version, which uses other solvers. That matters, because the brute-force test has caught versions that said "proven" and were wrong.
+- **The program.** It prints no certificate, and no proof assistant has checked it, so you'll have to trust the code, the compiler and the processor. The reasons to trust it are in the tests: on thousands of small random problems, where plain exhaustion is possible, both give the same answer. So does the Python version, which uses other solvers. That matters, because the brute-force test has caught versions that said "proven" and were wrong.
 
 In a mathematician's terms: the lemmas above are proved, and the case analysis is computer-assisted and unverified. If the time runs out before every case is closed, the solver says "best found, not proven" and prints the ceiling it has so far.
 
@@ -157,15 +158,15 @@ In a mathematician's terms: the lemmas above are proved, and the case analysis i
 | Version | What it is | 19 test searches | The example above |
 |---|---|---|---|
 | Python, first | Solved one bounty: the most Power under four fixed rules | can't do most of them | can't do it |
-| Python, universal | Any goal and any rules. In `python/` | 46 min | 10 min: 147.9 Power, no proof |
-| C++, first | A rewrite with its own search instead of general solvers | 2.5 s | 2 min |
+| Python, Gambit's Iteration | Any goal and any rules. In `python/` | 46 min | 10 min: 147.9 Power, no proof |
+| C++, Glass' Iteration | A rewrite with its own search instead of general solvers | 2.5 s | 2 min |
 | C++, current | The same search, tuned with the compiler's assembly at hand | 1.9 s | about 40 s |
 
 **Python, first.** It handed the whole problem to general solvers: SCIP for the ceiling, CP-SAT for the build. That was enough to prove a best build for one bounty in about half a minute.
 
-**Python, universal.** Eight features made it work for any rules: player levels, EP as a goal, class gear and shields, insanity, maximums, forced and banned items, weighted goals and lower jewel tiers. It is still here, because it searches with other software than the C++ version, which makes it a good check.
+**Python, Gambit's Iteration.** Eight features made it work for any rules: player levels, EP as a goal, class gear and shields, insanity, maximums, forced and banned items, weighted goals and lower jewel tiers. It is still here, because it searches with other software than the C++ version, which makes it a good check.
 
-**C++, first.** Nearly all of Python's time went to the general solvers, so a plain translation would have gained little. This version has its own search, the one described above, which knows what a build looks like.
+**C++, Glass' Iteration.** Nearly all of Python's time went to the general solvers, so a plain translation would have gained little. This version has its own search, the one described above, which knows what a build looks like.
 
 **C++, current.** No new ideas about builds, only about processors. The next section has the details.
 
@@ -194,13 +195,13 @@ Times on the laptop above, with nothing else running. The long example takes 34 
 | `--shields --class-gear --drawback --warded` | 418 s | 132 ms |
 | **All 19** | **46 min** | **1.9 s** |
 
-## What the optimization session did
+## Optimization session
 
-The goal was to make the solver as fast as possible, with overkill explicitly allowed, up to and including assembly.
+Gambit's Iteration had gotten all builds correct, but took an extremely long time to search for builds that had lots of parameters such as aledeph's bounty above. The goal then was to make the solver as fast as possible, up to and including assembly.
 
-**The big win was the rewrite.** Going from general solvers to a search built for this one problem is the step from minutes to milliseconds. The stat math was ported first and checked against 1,300 builds scored by the site itself. Then came the ceilings, the sieve, the 16 sets of prices, the jewel counting and the hunt.
+**Rewriting.** Going from general solvers to a search built for this one problem is the step from minutes to milliseconds. The stat math was ported first and checked against 1,300 builds scored by the site itself. Then came the ceilings, the sieve, the 16 sets of prices, the jewel counting and the hunt.
 
-**Then the compiler's assembly.** g++ turns the solver into about 130,000 instructions. A sampling profiler showed which of those the time goes to, and reading them showed why:
+**Assembly.** g++ turns the solver into about 130,000 instructions. A sampling profiler showed which of those the time goes to, and reading them showed why:
 
 - Values that are used together now sit together. The accessory scan runs through one lane of prices at a time in memory order, and the fields it needs of a piece went from 528 bytes to 16.
 - For every 16 pieces the best value at each price is stored, so one comparison often skips all 16.
@@ -209,7 +210,7 @@ The goal was to make the solver as fast as possible, with overkill explicitly al
 
 That took the hardest part of the example from 7.9 to 4.7 seconds on one thread, and the whole example from 2 minutes to about 40 seconds.
 
-**What was tried.** The first two were timed before those changes, the rest on the final code:
+**Attempts.** The first two were timed before those changes, the rest on the final code:
 
 | What | Effect |
 |---|---|
@@ -225,7 +226,7 @@ That took the hardest part of the example from 7.9 to 4.7 seconds on one thread,
 
 So no assembly: the compiler wins that one. What helped was reading its output and giving it better data to work with.
 
-**And the checks.** A fast wrong answer is worthless, so every version went through brute force on thousands of small random problems. That caught two mistakes that no ordinary search had shown. In the first, a rounding slip could let a slightly worse build win a tie on EP. The second was older and worse: the site stops counting warding at 6 and insanity at 5, and the sieve didn't, so it could throw out the best build of a set with a lot of warding. The brute-force test now makes plenty of those. The old code gets 39 of about 840 wrong, the current one none.
+**Checks.** A fast wrong answer is worthless, so every version went through brute force on thousands of small random problems. That caught two mistakes that no ordinary search had shown. In the first, a rounding slip could let a slightly worse build win a tie on EP. The second was older and worse: the site stops counting warding at 6 and insanity at 5, and the sieve didn't, so it could throw out the best build of a set with a lot of warding. The brute-force test now makes plenty of those. The old code gets 39 of about 840 wrong, the current one none.
 
 ## Files
 
@@ -250,7 +251,7 @@ This runs the 19 searches in `tests/searches.json` and checks the answers, then 
 
 `./ao_solver --verify FILE` checks the stat math against builds that the site scored. The file with those builds isn't included, because it is the site's data.
 
-## Good to know
+## DISCLAIMER
 
 - The answers are only as right as the site's data and formulas. The site is not affiliated with this project, and its item data isn't included here.
 - Many builds tie, so two runs can show different items with the same numbers.
