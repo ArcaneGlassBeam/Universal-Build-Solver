@@ -121,11 +121,11 @@ It is still a proof by cases. But a case is an enormous set of builds, and one i
 
 **The ceiling.** Let $g(x)$ be the goal of a build $x$, and let the rules be $r_i(x) \ge b_i$. Pick any prices $\lambda_i \ge 0$. For every build that meets the rules, each $r_i(x) - b_i$ is at least 0, so
 
-$$g(x) \;\le\; g(x) + \sum_i \lambda_i \bigl(r_i(x) - b_i\bigr).$$
+$$g(x) \le g(x) + \sum_i \lambda_i \bigl(r_i(x) - b_i\bigr).$$
 
 Stats add up over the pieces, so the right side splits into one term per piece. Write $v(p) = g(p) + \sum_i \lambda_i r_i(p)$ for what a piece $p$ is worth at these prices, with the best jewel in every socket. Then
 
-$$g(x) \;\le\; U(\lambda) \;=\; \max_{\text{chest}} v \;+\; \max_{\text{legs}} v \;+\; \max_{\text{3 accessories}} v \;-\; \sum_i \lambda_i b_i .$$
+$$g(x) \le U(\lambda) = \max_{\text{chest}} v + \max_{\text{legs}} v + \max_{\text{3 accessories}} v - \sum_i \lambda_i b_i .$$
 
 Working out $U(\lambda)$ takes one pass over the pieces, not over their combinations. This is weak duality, also known as Lagrangian relaxation. A linear program looks for the prices that make $U(\lambda)$ small, but the proof doesn't depend on it. The solver computes $U(\lambda)$ from the prices itself, and the inequality holds for all $\lambda \ge 0$. Bad prices give a useless ceiling, never a false one.
 
