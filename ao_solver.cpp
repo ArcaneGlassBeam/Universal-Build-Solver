@@ -380,11 +380,14 @@ static std::string describe(const Engine& eng, const Ask& ask) {
     return goal;
 }
 
-/// Works out many ceilings at once, one per thread.
-static std::vector<std::optional<double>> ceilings(const Engine& eng, const std::vector<Ask>& asks, int threads, double seconds) {
-    std::vector<std::optional<double>> out(asks.size());
+/// Works out many ceilings at once, one per thread. As text, because one that ran out of time has to say so.
+static std::vector<std::string> ceilings(const Engine& eng, const std::vector<Ask>& asks, int threads, double seconds, const std::string& before) {
+    std::vector<std::string> out(asks.size());
     std::atomic<size_t> next{0};
-    auto work = [&] { for (size_t k; (k = next++) < asks.size();) out[k] = ceiling(eng, asks[k], 1, seconds); };
+    auto work = [&] { for (size_t k; (k = next++) < asks.size();) {
+        bool late = false; auto top = ceiling(eng, asks[k], 1, seconds, &late);
+        out[k] = !top ? "impossible" : fmt(late ? "%s%.2f (or less, the time ran out)" : "%s%.2f", before.c_str(), *top);
+    } };
     std::vector<std::thread> pool;
     for (int t = 1; t < std::min(threads, int(asks.size())); t++) pool.emplace_back(work);
     work();
@@ -423,9 +426,8 @@ int main(int argc, char** argv) {
         if (!ep) die("--curve needs an EP minimum");
         std::vector<Ask> asks; std::vector<int> at;
         for (int v = int(*ep) - 40; v < int(*ep) + 60; v += 5) { asks.push_back(ask); asks.back().low.set(EP, v); at.push_back(v); }
-        auto tops = ceilings(eng, asks, threads, seconds);
-        for (size_t k = 0; k < at.size(); k++)
-            std::printf("  EP %d: %s\n", at[k], tops[k] ? fmt("%s up to %.2f", goal.c_str(), *tops[k]).c_str() : "impossible");
+        auto tops = ceilings(eng, asks, threads, seconds, goal + " up to ");
+        for (size_t k = 0; k < at.size(); k++) std::printf("  EP %d: %s\n", at[k], tops[k].c_str());
         return finish();
     }
     std::printf("Searching...\n"); std::fflush(stdout);
@@ -440,6 +442,7 @@ int main(int argc, char** argv) {
     std::printf("\nBEST BUILD (%s)\n", ans.proven ? "proven, nothing beats it" : fmt("best found, not proven: at most %.2f is possible", ans.bound).c_str());
     show(eng, ask, ans.build);
     if (ask.goal.size() > 1 || (ask.goal[0].first == EP && ask.goal[0].second.n != ask.goal[0].second.d)) std::printf("  Goal: %g\n", ans.goal);
+    if (ans.proven && !ans.tie_proven) std::printf("  Note: not every tie was checked, so a build with the same %s could still have more EP.\n", goal.c_str());
     if (ask.class_gear) {
         bool less = false; Units u = goal_units(eng, ask);
         for (int s = 0; s < WAR; s++) less |= u.k[s] < 0 || ask.high.find(s) || ask.high.find(EP);
@@ -454,8 +457,8 @@ int main(int argc, char** argv) {
     if (!ask.shields) test("shields allowed", [](Ask& a) { a.shields = true; });
     if (!ask.class_gear) test("class / Arcanium gear allowed", [](Ask& a) { a.class_gear = true; });
     if (ask.drawback == 0) test("drawback allowed", [](Ask& a) { a.drawback = INF; });
-    auto tops = ceilings(eng, asks, threads, seconds);
+    auto tops = ceilings(eng, asks, threads, seconds, goal + " ");
     std::printf("\nDROP ONE RULE (ceiling before the site's per-slot rounding)\n");
-    for (size_t k = 0; k < asks.size(); k++) std::printf("  %s: %s %.2f\n", labels[k].c_str(), goal.c_str(), tops[k].value_or(NAN));
+    for (size_t k = 0; k < asks.size(); k++) std::printf("  %s: %s\n", labels[k].c_str(), tops[k].c_str());
     return finish();
 }

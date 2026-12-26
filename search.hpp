@@ -2585,11 +2585,13 @@ inline Answer best_build(const Engine& eng, const Ask& ask, double seconds, int 
 }
 
 /// The most the goal could be before the site's rounding, or nothing if the rules can't be met.
-inline std::optional<double> ceiling(const Engine& eng, const Ask& ask, int threads, double seconds) {
+/// late: the time ran out. No build passes the ceiling then either, but the real one can be lower, or the rules impossible.
+inline std::optional<double> ceiling(const Engine& eng, const Ask& ask, int threads, double seconds, bool* late = nullptr) {
     auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
     Units g = goal_units(eng, ask);
     Search s(eng, ask, true, threads, end, g);
     s.solve();
+    if (late) *late = !s.impossible && !s.proven();
     if (s.impossible) return std::nullopt;
     return (s.found && s.proven() ? s.value : s.bound) / g.per;
 }

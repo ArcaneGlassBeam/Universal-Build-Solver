@@ -1122,6 +1122,7 @@ class Answer:
     goal: float = None
     bound: float = None                                         # nothing legal beats this
     proven: bool = False                                        # with no build: proven impossible
+    tie_proven: bool = True                                     # nothing with the same goal has more EP
 
 
 def best_build(eng, ask, seconds=600, say=lambda text: None):
@@ -1185,22 +1186,29 @@ def best_build(eng, ask, seconds=600, say=lambda text: None):
         elif status == "stuck":
             split, bound = True, min(bound, seen)
     if set(ask.goal) != {"EP"}:                                 # of the builds that tie, take the most EP
-        ties = [(build, value)]
+        ties, most = [(build, value)], math.inf                 # most: no tie has more EP than this
         if split or ask.atlantean:
             liked = pooled(eng, ask, cols, seconds=max(5, min(60, left())), tie=value)
+            if liked: most = liked[0]
             if liked and liked[1]:
                 ties.append(exact(eng, ask, (liked[1], *cols[1:]), None, value, None, 8, True)[:2])
         if not ties[-1][0] or len(ties) < 2:
-            ties.append(exact(eng, ask, cols, relaxed, value, None, max(5, min(30, left())), True, build, split)[:2])
-        build, value = max((t for t in ties if t[0]),
-                           key=lambda t: (t[1], eng.total(t[0], points_for(eng, ask, t[0])[0])["EP"]))
+            *found, status, seen = exact(eng, ask, cols, relaxed, value, None, max(5, min(30, left())), True, build, split)
+            ties.append(found)
+            if status == "found": most = min(most, seen)
+        ep = lambda b: in_units(ep_units(eng)[0], eng.total(b, points_for(eng, ask, b)[0]))
+        build, value = max((t for t in ties if t[0]), key=lambda t: (t[1], ep(t[0])))
+        return Answer(build, float(value / per), float(bound / per), value >= bound, ep(build) >= math.floor(most + 1e-3))
     return Answer(build, float(value / per), float(bound / per), value >= bound)
 
 
-def ceiling(eng, ask):
-    """The most the goal could be before the site's rounding, or None if the rules can't be met."""
-    top = pooled(eng, ask, rounding=False)
-    return None if top is None else top[0] / float(goal_units(eng, ask)[1])
+def ceiling(eng, ask, seconds=60):
+    """The most the goal could be before the site's rounding, as text. When the time runs out, no build passes
+    the number either, but the real ceiling can be lower."""
+    end = time.monotonic() + seconds
+    top = pooled(eng, ask, rounding=False, seconds=seconds)
+    if top is None: return "impossible"
+    return f"{top[0] / float(goal_units(eng, ask)[1]):.2f}" + " (or less, the time ran out)" * (time.monotonic() > end)
 
 
 # =================================================================== output
@@ -1387,7 +1395,7 @@ def main():
         if "EP" not in ask.low: sys.exit("--curve needs an EP minimum")
         for ep in range(int(ask.low["EP"]) - 40, int(ask.low["EP"]) + 60, 5):
             top = ceiling(eng, replace(ask, low={**ask.low, "EP": ep}))
-            print(f"  EP {ep}: " + ("impossible" if top is None else f"{goal} up to {top:.2f}"), flush=True)
+            print(f"  EP {ep}: " + (top if top == "impossible" else f"{goal} up to {top}"), flush=True)
         return
     print("Searching...", flush=True)
     ans = best_build(eng, ask, args.time, lambda text: print(text, flush=True))
@@ -1400,19 +1408,21 @@ def main():
     print(f"\nBEST BUILD ({'proven, nothing beats it' if ans.proven else f'best found, not proven: at most {ans.bound:.2f} is possible'})")
     show(eng, ask, ans.build)
     if len(ask.goal) > 1 or ask.goal.get("EP", 1) != 1: print(f"  Goal: {ans.goal:g}")
+    if ans.proven and not ans.tie_proven:
+        print(f"  Note: not every tie was checked, so a build with the same {goal} could still have more EP.")
     if ask.class_gear and any(s in ask.senses(eng)[1] for s in STATS if s not in FLAT):
         print("  Note: assumes Spirit gear at full strength. Under a maximum, spending fewer points could do better.")
     if ask.atlantean:
         return
     print("\nDROP ONE RULE (ceiling before the site's per-slot rounding)")
-    print(f"  all rules: {goal} {ceiling(eng, ask):.2f}")
+    print(f"  all rules: {goal} {ceiling(eng, ask)}")
     tests = [(f"no {s} rule", replace(ask, low={k: v for k, v in ask.low.items() if k != s})) for s in ask.low]
     tests += [(f"no {s} maximum", replace(ask, high={k: v for k, v in ask.high.items() if k != s})) for s in ask.high]
     if not ask.shields: tests.append(("shields allowed", replace(ask, shields=True)))
     if not ask.class_gear: tests.append(("class / Arcanium gear allowed", replace(ask, class_gear=True)))
     if not ask.drawback: tests.append(("drawback allowed", replace(ask, drawback=math.inf)))
     for label, other in tests:
-        print(f"  {label}: {goal} {ceiling(eng, other):.2f}", flush=True)
+        print(f"  {label}: {goal} {ceiling(eng, other)}", flush=True)
 
 
 if __name__ == "__main__":

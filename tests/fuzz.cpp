@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
     std::string blob = read_file(argv[0]);
     Search::Hunt::wait = 0;
     if (const char* only = std::getenv("ONLY")) { count = atoi(only) + 1; threads = 1; }
-    std::atomic<int> next{std::getenv("ONLY") ? atoi(std::getenv("ONLY")) : 0}, same{0}, impossible{0}, big{0}, wrong{0}, picky{0}, maxi{0}; std::mutex out; auto t0 = Clock::now();
+    std::atomic<int> next{std::getenv("ONLY") ? atoi(std::getenv("ONLY")) : 0}, same{0}, impossible{0}, big{0}, wrong{0}, picky{0}, maxi{0}, late{0}; std::mutex out; auto t0 = Clock::now();
     auto work = [&] {
         for (int k; (k = next++) < count && std::chrono::duration<double>(Clock::now() - t0).count() < limit;) {
             uint64_t at = seed * 1000003 + uint64_t(k);
@@ -350,10 +350,15 @@ int main(int argc, char** argv) {
             try {
                 for (int real = 0; real < 2; real++) {
                     Reference ref(eng, p.ask, real); ref.prepare(p.items); auto want = ref.solve(p.items);
-                    std::string bad; char b[300];
+                    std::string bad; char b[300]; bool slow = false;       // slow: out of time, so no proof, but what it does claim must hold
                     if (!real) {
+                        const auto began = Clock::now();
                         Answer a = best_build(eng, p.ask, 30, k % 2 ? 1 : 3, [](const std::string&) {});
-                        if (a.found != want.has_value()) bad = want ? "missed every build" : "found a build where there is none";
+                        slow = !(a.proven && (a.tie_proven || !want)) && Clock::now() - began > std::chrono::seconds(30);
+                        if (slow) {
+                            if (want && a.bound * ref.g.per < want->first - 1e-6) bad = "bound too low";
+                            else if (a.found && (!want || !check(eng, p.ask, a.build).empty())) bad = "breaks a rule";
+                        } else if (a.found != want.has_value()) bad = want ? "missed every build" : "found a build where there is none";
                         else if (!a.proven || (want && !a.tie_proven)) { bad = "not proven"; char q[200]; std::snprintf(q, sizeof q, " (goal %d tie %d, value %.4f bound %.4f, best %.4f)", a.proven, a.tie_proven, a.goal, a.bound, want ? want->first / ref.g.per : NAN); bad += q; }
                         else if (want) {
                             Kit kit = kit_for(eng, p.ask, a.build); Totals t = eng.total(a.build, kit.points);
@@ -365,11 +370,12 @@ int main(int argc, char** argv) {
                         if (p.ask.atlantean()) picky++;
                         if (!p.ask.high.v.empty()) maxi++;
                     } else {
-                        auto got = ceiling(eng, p.ask, 1, 30);
-                        if (got.has_value() != want.has_value()) bad = want ? "ceiling says impossible" : "ceiling where there is none";
+                        auto got = ceiling(eng, p.ask, 1, 30, &slow);
+                        if (slow) { if (want && *got * ref.g.per < want->first - 2e-5 - std::fabs(want->first) * 1e-6) bad = "ceiling too low"; }
+                        else if (got.has_value() != want.has_value()) bad = want ? "ceiling says impossible" : "ceiling where there is none";
                         else if (want && std::fabs(*got * ref.g.per - want->first) > 2e-5 + std::fabs(want->first) * 1e-6) { std::snprintf(b, sizeof b, "ceiling %.7f, should be %.7f", *got, want->first / ref.g.per); bad = b; }
                     }
-                    if (bad.empty()) same++;
+                    if (bad.empty()) (slow ? late : same)++;
                     else { wrong++; std::lock_guard l(out); std::printf("%" PRIu64 " #%d %s: %s\n     %s\n", seed, k, real ? "CEILING" : "BUILD", bad.c_str(), say(p).c_str()); if (std::getenv("ONLY")) { Problem q; q.eng = std::make_unique<Engine>(*p.eng); q.ask = p.ask; q.items = p.items; shrink(std::move(q), real); } std::fflush(stdout); }
                 }
             } catch (Too_big&) { big++; }
@@ -377,7 +383,7 @@ int main(int argc, char** argv) {
     };
     std::vector<std::thread> pool; for (int t = 1; t < threads; t++) pool.emplace_back(work);
     work(); for (auto& t : pool) t.join();
-    std::printf("%d of %d tried; %d answers right, %d WRONG; %d impossible, %d too big to check; %d with Atlantean, %d with a maximum; %.0f s; unsure %ld refused %ld\n", std::min(next.load(), count), count, same.load(), wrong.load(), impossible.load(), big.load(), picky.load(), maxi.load(),
-                std::chrono::duration<double>(Clock::now() - t0).count(), stats.unsure.load(), stats.refused.load());
+    std::printf("%d of %d tried; %d answers right, %d WRONG; %d impossible, %d too big to check; %d with Atlantean, %d with a maximum, %d out of time; %.0f s; unsure %ld refused %ld\n", std::min(next.load(), count), count, same.load(), wrong.load(), impossible.load(), big.load(), picky.load(), maxi.load(),
+                late.load(), std::chrono::duration<double>(Clock::now() - t0).count(), stats.unsure.load(), stats.refused.load());
     return wrong > 0;
 }

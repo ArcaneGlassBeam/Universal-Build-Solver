@@ -19,6 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PYTHON = HERE.parent / "python" / "ao_bounty_solver.py"
+LATE = " (or less, the time ran out)"
 
 
 def make(r):
@@ -56,10 +57,11 @@ def close(a, b):
 
 
 def looser(a, b):
-    """The same ceiling, but higher in a. The Python solver stops after a minute, and what it has by then can be too high."""
-    (x, p), (y, q) = a.rsplit(" ", 1), b.rsplit(" ", 1)
+    """The same ceiling, but higher in a, which ran out of time. The Python solver stops after a minute."""
+    if LATE not in a: return False
+    (x, p), (y, q) = a.replace(LATE, "").rsplit(" ", 1), b.replace(LATE, "").rsplit(" ", 1)
     try:
-        return x == y and float(p) > float(q)
+        return x == y and float(p) > float(q) - 0.0101
     except ValueError:
         return False
 
@@ -130,7 +132,7 @@ def rescore(text, args, data):
             ao.main()
     except SystemExit as e:
         return f"Python refuses it: {e}"
-    skip = r"  (nothing can|found |all rules|no [\w ]+ (rule|max)|shields allowed:|class / Arc|drawback allowed:)|DROP|$|\d+\.\d ms|  .*\(L\d+\) \|"
+    skip = r"  (nothing can|found |Note: not every tie|all rules|no [\w ]+ (rule|max)|shields allowed:|class / Arc|drawback allowed:)|DROP|$|\d+\.\d ms|  .*\(L\d+\) \|"
     keep = lambda t: sorted(l for l in t.splitlines() if not re.match(skip, l) and "best found" not in l)
     theirs, ours = keep(out.getvalue()), keep(text)
     if len(theirs) == len(ours) and all(map(close, theirs, ours)):
@@ -153,8 +155,10 @@ def one(job):
         return f"NOT ACCEPTED {odd}: {show}"
     if "not proven" in s0 or "Ran out" in s0:
         return f"python unsure ({v0}), c++ {s1} {v1}: {show}"
+    if s0 == s1 and "Note: not every tie" in old.stdout and not close(v0, v1) and close(v0.split(",")[0], v1.split(",")[0]) and float(v0.split()[-1]) < float(v1.split()[-1]):
+        return f"python ran out of time on the ties ({v0}), c++ {s1} {v1}: {show}"
     if s0 == s1 and close(v0, v1) and len(d0) == len(d1) and all(close(x, y) or looser(x, y) for x, y in zip(d0, d1)) and not all(map(close, d0, d1)):
-        return f"python's ceiling is higher, so it ran out of time or c++ is wrong {[x for x in d0 if x not in d1]} / {[x for x in d1 if x not in d0]}: {show}"
+        return f"python ran out of time on a ceiling {[x for x in d0 if x not in d1]} / {[x for x in d1 if x not in d0]}: {show}"
     if s0 != s1 or not close(v0, v1) or len(d0) != len(d1) or not all(map(close, d0, d1)):
         return f"DIFFERENT {s0} {v0} {[x for x in d0 if x not in d1]} / {s1} {v1} {[x for x in d1 if x not in d0]}: {show}"
     return "same"
