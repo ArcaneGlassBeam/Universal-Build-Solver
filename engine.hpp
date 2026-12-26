@@ -222,7 +222,7 @@ struct Item {
     int name_id = 0;                                        // the same for items that count as duplicates
 };
 struct Enchant { std::string name; int share = 0; StatList stats; double warding = 0; bool removes_atlantean = false; };
-struct Modifier { std::string name; int share = 0; StatList gives; };
+struct Modifier { std::string name; int share = 0; StatList gives; double cap = 1e9; };      // cap: item level where it stops growing
 struct Gem { std::string name; int share = 0; StatList parts; double drawback = 0; };   // parts: value at size 1, tier factor 1
 struct Named { std::string id; int share = 0; };
 struct Awakening { std::string name; bool second_magic, second_style, no_magic, no_melee; };
@@ -288,7 +288,7 @@ public:
         return o;
     }
     Bag modifier_stats(int mod, const Bag& base, double lv) const {
-        if (mod != imbued) return given(mods[mod].gives, lv);
+        if (mod != imbued) return given(mods[mod].gives, std::min(lv, mods[mod].cap));
         Bag o; int n = 0;
         for (int s : imbued_order) n += base.get(s) > 0;
         double boost = std::min(n, imb_cap) * imb_slope + imb_start;
@@ -300,9 +300,9 @@ public:
         }
         return o;
     }
-    Bag faction_stats(int f, double lv) const { return given(factions[f].gives, lv); }
+    Bag faction_stats(int f, double lv) const { return given(factions[f].gives, std::min(lv, factions[f].cap)); }
     double essence(int s, double lv) const {
-        double v = atl_factor * gscale[s] * lv;
+        double v = atl_factor * gscale[s] * std::min(lv, mods[atlantean].cap);
         return s == DEF ? v * atl_def1 * atl_def2 : s == POW ? v : v * atl_sub;
     }
 
@@ -654,6 +654,7 @@ inline void Engine::load(const std::string& blob) {
         en.removes_atlantean = en.name == "Virtuous";
         enchants.push_back(en);
     }
+    auto cap = [](const auto& x) { auto* c = x.find("capLevel"); return c && c->truthy() ? c->num : 1e9; };
     for (auto& x : m["modifiers"].arr) {
         if (x["name"].str == "Atlantean") {
             atlantean = int(mods.size());
@@ -661,10 +662,10 @@ inline void Engine::load(const std::string& blob) {
         }
         if (x["name"].str == "Imbued") imbued = int(mods.size());
         if (x["name"].str == "Gilded") gilded = int(mods.size());
-        mods.push_back({x["name"].str, int(x["shareId"].num), stat_list(x.find("givenStats"))});
+        mods.push_back({x["name"].str, int(x["shareId"].num), stat_list(x.find("givenStats")), cap(x)});
     }
     if (atlantean < 0 || imbued < 0 || gilded < 0 || missing.size() > 6) die("The site changed its modifiers, so this solver needs an update.");
-    for (auto& x : m["factionModifiers"].arr) factions.push_back({x["name"].str, int(x["shareId"].num), stat_list(x.find("givenStats"))});
+    for (auto& x : m["factionModifiers"].arr) factions.push_back({x["name"].str, int(x["shareId"].num), stat_list(x.find("givenStats")), cap(x)});
     for (auto& x : m["gems"]["tiers"].arr) tiers.push_back(x.str);
     for (const char* group : {"rare", "mystic"})
         for (auto& x : m["gems"][group].arr) {

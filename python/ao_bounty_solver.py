@@ -259,12 +259,13 @@ class Engine:
             out = {s: self.gscale[s] * (c["standardFactor"] * level / n * boost) * kind(s) for s in have}
             return {s: v for s, v in out.items() if v}
         kind = lambda s: 1 if s == "Power" else c["defenseMultiplier"] if s == "Defense" else c["secondaryMultiplier"]
+        level = min(level, mod.get("capLevel") or level)            # some could stop growing at an item level
         return {s: c["standardFactor"] * self.gscale[s] * v * level * kind(s)
                 for s, v in mod.get("givenStats", {}).items()}
 
     def essence(self, stat, level):
         c, a = self.const["modifierBase"], self.rule["atlantean"]
-        v = c["atlanteanFactor"] * self.gscale[stat] * level
+        v = c["atlanteanFactor"] * self.gscale[stat] * min(level, self.mods["Atlantean"].get("capLevel") or level)
         if stat == "Defense":
             return v * a["defenseFirstFactor"] * a["defenseSecondFactor"]
         return v if stat == "Power" else v * c["atlanteanSecondaryMultiplier"]
