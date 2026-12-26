@@ -1,0 +1,6 @@
+ao_solver
+tests/fuzz
+__pycache__/
+# the site's data: downloaded on the first run, not ours to share
+*.bin
+site_test_builds.json

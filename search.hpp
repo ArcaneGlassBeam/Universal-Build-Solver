@@ -1,0 +1,2595 @@
+// The search: finds the best build and proves nothing beats it.
+//
+// HOW IT WORKS
+// 1. Ceiling. Put a price on every rule (so much goal per point of Defense, and so on) and the best
+//    build splits into independent choices: the best chest, the best legs, the best three accessories,
+//    the best jewel. For ANY prices the sum of those is a ceiling on the goal. A tiny linear program
+//    finds the prices with the lowest ceiling. What Atlantean adds is worked out exactly per piece.
+// 2. Shortlist. With those prices, using a piece other than the best one costs a known amount. Pieces
+//    that would drop the ceiling below the target can't be in a build that reaches it, and neither can
+//    pieces that are never better than three others. That leaves about 100 of 580,000 in the default search.
+// 3. Branch. Fix the chest, find new prices for what is left, shortlist again, and so on for legs and
+//    shield. The accessories come last and are tried against 16 sets of prices at once ("lanes"): each
+//    set gives a ceiling, and one below the target is enough to move on. A few instructions per piece.
+// 4. Jewels. Once the pieces are fixed, count jewels. A fused jewel is two halves, rounded down, so
+//    count halves first (few kinds) and pair them up after. Jewels come in steps, so whatever a rule
+//    gets beyond its minimum is wasted and comes off the ceiling. Most sets of pieces fail here.
+// 5. The site adds each slot up in floating point, so 3 x 11.2 can show as 33.5. What survives is
+//    filled slot by slot with the site's own math, in every order that shows something different.
+//
+// The proof needs every ceiling to be a true one, so all rounding here goes in the safe direction.
+// The first target is the ceiling itself; if nothing reaches it the target drops, further every time.
+//
+// With tight rules the best build can be far below the ceiling, and going down that far takes long.
+// So after a quarter of a second half the threads go out hunting: simulated annealing over the pieces,
+// with steps 3 to 5 to judge them. It finds good builds in seconds but proves nothing. What it finds
+// becomes the target of the rest of the search, which then only has to prove that nothing beats it.
+#pragma once
+#include "engine.hpp"
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <random>
+#include <optional>
+#include <thread>
+#include <unordered_map>
+#ifdef __AVX512F__
+#include <immintrin.h>
+#endif
+
+constexpr int EP = NS;                                      // stands for EP where a stat is expected
+constexpr double INF = std::numeric_limits<double>::infinity();
+using Clock = std::chrono::steady_clock;
+
+// =================================================================== what to search for
+struct Limits {
+    std::vector<std::pair<int, double>> v;                  // in the order they were given
+    const double* find(int s) const { for (auto& x : v) if (x.first == s) return &x.second; return nullptr; }
+    void set(int s, double x) { for (auto& y : v) if (y.first == s) { y.second = x; return; } v.emplace_back(s, x); }
+    void erase(int s) { std::erase_if(v, [&](auto& x) { return x.first == s; }); }
+};
+
+struct Ask {
+    std::vector<std::pair<int, Frac>> goal = {{POW, {1, 1}}};                           // stat or EP -> weight
+    Limits low{{{DEF, 1000}, {DEX, 200}, {SIZ, 200}, {EP, 1100}}}, high;                // EP must be ABOVE its minimum
+    bool shields = false, class_gear = false, warded = false;
+    std::optional<std::vector<int>> magics, styles;         // nothing: pick the best
+    double drawback = 0;
+    int insanity = 0, tier = 5;
+    std::vector<std::set<int>> force;                       // one set of items (by index) per forced name
+    std::set<int> ban;
+    bool atlantean() const { return warded || insanity > 0; }
+};
+
+struct Units { i64 k[NS] = {}; double per = 1; };           // whole-number weights: value = units / per
+
+inline Units to_units(const Frac (&w)[NS]) {
+    i64 size = 1, share = 0; Units u;
+    for (auto& x : w) size = std::lcm(size, x.d);
+    for (int s = 0; s < NS; s++) { u.k[s] = w[s].n * (size / w[s].d); share = std::gcd(share, u.k[s]); }
+    if (!share) share = 1;
+    for (auto& x : u.k) x /= share;
+    u.per = double(10 * size) / double(share);
+    return u;
+}
+inline Units goal_units(const Engine& eng, const Ask& ask) {
+    Frac w[NS];
+    for (auto& [s, x] : ask.goal) {
+        if (s != EP) w[s] = w[s] + x;
+        else for (int k = 0; k < NS; k++) w[k] = w[k] + x * eng.ep_exact[k];
+    }
+    return to_units(w);
+}
+inline Units ep_units(const Engine& eng) {
+    i64 size = 1; Units u;
+    for (auto& x : eng.ep_exact) size = std::lcm(size, x.d);
+    for (int s = 0; s < NS; s++) u.k[s] = eng.ep_exact[s].n * (size / eng.ep_exact[s].d);
+    u.per = double(10 * size);
+    return u;
+}
+/// Smallest EP in units that shows as more than value, or the largest that shows as at most value.
+inline i64 ep_limit(double per, double value, bool above) {
+    auto shown = [&](i64 k) { return std::floor(double(k) / per * 100 + 0.5) / 100; };
+    i64 k = i64(std::floor(value * per)) - 2;
+    while (shown(k) <= value) k++;
+    return above ? k : k - 1;
+}
+inline i64 in_units(const Units& u, const Totals& t) {
+    i64 v = 0;
+    for (int s = 0; s < NS; s++) v += u.k[s] * t.tenths[s];
+    return v;
+}
+
+struct Kit { Points points{}; std::vector<int> magics, styles; };                       // what the player needs for a build
+inline Kit kit_for(const Engine& eng, const Ask& ask, const Slots& build) {
+    std::map<std::string, int> mag, sty; bool spirit = false; Kit k;
+    for (auto& p : build) {
+        if (!p) continue;
+        const Item& it = eng.items[p.item];
+        if (it.magic >= 0) mag[eng.magics[it.magic].id] = it.magic;
+        if (it.style >= 0) sty[eng.styles[it.style].id] = it.style;
+        spirit |= it.type == SPIRIT;
+    }
+    if (ask.magics) k.magics = *ask.magics; else for (auto& [id, v] : mag) k.magics.push_back(v);
+    if (ask.styles) k.styles = *ask.styles; else for (auto& [id, v] : sty) k.styles.push_back(v);
+    k.points = eng.points_for(int(k.magics.size()), int(k.styles.size()), spirit);
+    return k;
+}
+
+/// Rebuilds the build with the site's math. Returns everything wrong with it, normally nothing.
+inline std::vector<std::string> check(const Engine& eng, const Ask& ask, const Slots& build) {
+    std::vector<std::string> out;
+    Kit kit = kit_for(eng, ask, build);
+    Totals t = eng.total(build, kit.points);
+    auto value = [&](int s) { return s == EP ? t.ep : t.tenths[s] / 10.0; };
+    auto name = [](int s) { return std::string(s == EP ? "EP" : STATS[s]); };
+    for (auto [s, v] : ask.low.v) if (!(s == EP ? t.ep > v : value(s) >= v)) out.push_back(name(s) + " too low");
+    for (auto [s, v] : ask.high.v) if (value(s) > v) out.push_back(name(s) + " too high");
+    for (auto& why : eng.problems(build, kit.magics, kit.styles)) for (auto& w : why) out.push_back(w);
+    double bad = 0, good = 0;
+    std::set<int> used;
+    for (auto& p : build) {
+        if (!p) continue;
+        const Item& it = eng.items[p.item];
+        used.insert(p.item);
+        Bag b = eng.slot_total(p);
+        bad += b.get(INS); good += b.get(WAR);
+        if (int(p.jewels.size()) > it.sockets + (p.modifier == eng.gilded)) out.push_back("too many jewels");
+        auto lv = eng.item_levels(it);
+        if (std::find(lv.begin(), lv.end(), p.level) == lv.end()) out.push_back("wrong item level");
+        for (auto& j : p.jewels) if (j.tier > ask.tier || (j.fused >= 0 && j.fused_tier > ask.tier)) out.push_back("jewel tier");
+        if (ask.ban.count(p.item)) out.push_back("banned item");
+        if (!ask.class_gear && it.type != NORMAL) out.push_back("class gear");
+        if (p.modifier >= 0 && std::find(it.valid.begin(), it.valid.end(), p.modifier) == it.valid.end()) out.push_back("modifier");
+        if (p.faction >= 0 && std::find(it.valid.begin(), it.valid.end(), 100 + p.faction) == it.valid.end()) out.push_back("faction");
+    }
+    for (auto& ids : ask.force)
+        if (std::none_of(ids.begin(), ids.end(), [&](int i) { return used.count(i) > 0; })) out.push_back("forced item missing");
+    if (bad - (ask.warded ? good : 0) > ask.insanity) out.push_back("insanity");
+    if (t.tenths[DRA] / 10.0 > ask.drawback) out.push_back("drawback");
+    if (!ask.shields && build[5]) out.push_back("shield");
+    return out;
+}
+
+// =================================================================== small tools
+/// std::sort for lists of a handful, which it is slow at.
+template <class T, class Before>
+void sort_few(T* from, T* to, Before before) {
+    for (T* a = from + (from != to); a < to; a++) {
+        T x = *a; T* b = a;
+        for (; b > from && before(x, b[-1]); b--) *b = b[-1];
+        *b = x;
+    }
+}
+template <class T> struct Aligned {
+    using value_type = T;
+    Aligned() = default;
+    template <class U> Aligned(const Aligned<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(64))); }
+    void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
+    bool operator==(const Aligned&) const { return true; }
+};
+using Table = std::vector<double, Aligned<double>>;
+
+// Eight numbers at a time. One instruction each with AVX-512; without it the compiler splits them up.
+using V8 = double __attribute__((vector_size(64)));
+inline V8 load(const double* p) { return *reinterpret_cast<const V8*>(p); }             // p must be aligned to 64 bytes
+inline void store(double* p, V8 x) { *reinterpret_cast<V8*>(p) = x; }
+inline V8 all(double x) { return x - V8{}; }
+#ifdef __AVX512F__
+inline V8 madd(V8 a, V8 b, V8 c) { return _mm512_fmadd_pd(a, b, c); }                   // a * b + c
+inline unsigned below(V8 a, V8 b) { return _mm512_cmp_pd_mask(a, b, _CMP_LT_OQ); }      // one bit per a < b
+inline V8 larger(V8 a, V8 b) { return _mm512_max_pd(a, b); }
+inline V8 floored(V8 a) { return _mm512_floor_pd(a); }
+inline double sum(V8 a) { return _mm512_reduce_add_pd(a); }
+inline V8 without(V8 a, int k) { return _mm512_permutexvar_pd(_mm512_and_si512(_mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0), _mm512_set1_epi64(~k)), a); }   // number i & ~k for each i
+#else
+inline V8 madd(V8 a, V8 b, V8 c) { return a * b + c; }
+inline unsigned below(V8 a, V8 b) { unsigned k = 0; for (int i = 0; i < 8; i++) k |= unsigned(a[i] < b[i]) << i; return k; }
+inline V8 larger(V8 a, V8 b) { return a > b ? a : b; }
+inline V8 floored(V8 a) { for (int i = 0; i < 8; i++) a[i] = std::floor(a[i]); return a; }
+inline double sum(V8 a) { double t = 0; for (int i = 0; i < 8; i++) t += a[i]; return t; }
+inline V8 without(V8 a, int k) { V8 b; for (int i = 0; i < 8; i++) b[i] = a[i & ~k]; return b; }
+#endif
+
+/// Which of 16 numbers are below x, one bit each
+inline unsigned below16(const float* a, float x) {
+#ifdef __AVX512F__
+    return _mm512_cmp_ps_mask(_mm512_load_ps(a), _mm512_set1_ps(x), _CMP_LT_OQ);
+#else
+    unsigned k = 0; for (int i = 0; i < 16; i++) k |= unsigned(a[i] < x) << i;
+    return k;
+#endif
+}
+
+/// The same for 16 pairs of numbers: a < b
+inline unsigned below16(const float* a, const float* b) {
+#ifdef __AVX512F__
+    return _mm512_cmp_ps_mask(_mm512_load_ps(a), _mm512_load_ps(b), _CMP_LT_OQ);
+#else
+    unsigned k = 0; for (int i = 0; i < 16; i++) k |= unsigned(a[i] < b[i]) << i;
+    return k;
+#endif
+}
+
+/// Floats next to 16 numbers: never lower than them, and never higher
+inline void floats_above(const double* a, float* out) {
+#ifdef __AVX512F__
+    for (int i = 0; i < 16; i += 8) _mm256_store_ps(out + i, _mm512_cvt_roundpd_ps(_mm512_load_pd(a + i), _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+#else
+    for (int i = 0; i < 16; i++) { out[i] = float(a[i]); if (double(out[i]) < a[i]) out[i] = std::nextafter(out[i], HUGE_VALF); }
+#endif
+}
+inline void floats_below(const double* a, float* out) {
+#ifdef __AVX512F__
+    for (int i = 0; i < 16; i += 8) _mm256_store_ps(out + i, _mm512_cvt_roundpd_ps(_mm512_load_pd(a + i), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+#else
+    for (int i = 0; i < 16; i++) { out[i] = float(a[i]); if (double(out[i]) > a[i]) out[i] = std::nextafter(out[i], -HUGE_VALF); }
+#endif
+}
+
+/// Swaps the rows and columns of a 16 x 16 table. to: the first row, `apart` floats to the next.
+inline void turned(const float* from, float* to, size_t apart) {
+    using V16 = float __attribute__((vector_size(64)));
+    V16 a[16], b[16];
+    for (int i = 0; i < 16; i++) a[i] = *reinterpret_cast<const V16*>(from + 16 * i);
+    for (int round = 0; round < 4; round++) {               // shuffling the cards perfectly four times does it
+        for (int i = 0; i < 8; i++) {
+            b[2 * i] = __builtin_shufflevector(a[i], a[i + 8], 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+            b[2 * i + 1] = __builtin_shufflevector(a[i], a[i + 8], 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+        }
+        for (int i = 0; i < 16; i++) a[i] = b[i];
+    }
+    for (int i = 0; i < 16; i++) *reinterpret_cast<V16*>(to + apart * size_t(i)) = a[i];
+}
+
+/// a . b, where n is a multiple of 8
+[[gnu::always_inline]] inline double dot(const double* a, const double* b, int n) {
+    V8 s = load(a) * load(b);
+    for (int i = 8; i < n; i += 8) s = madd(load(a + i), load(b + i), s);
+    return sum(s);
+}
+
+/// Are all 64 counts of a at most those of b?
+inline bool within(const uint8_t* a, const uint8_t* b) {
+#ifdef __AVX512BW__
+    return !_mm512_cmpgt_epu8_mask(_mm512_load_si512(a), _mm512_load_si512(b));
+#else
+    int over = 0; for (int i = 0; i < 64; i++) over |= a[i] > b[i];
+    return !over;
+#endif
+}
+
+constexpr int MAXM = 28, MAXD = 40, MAXR = 48;              // rules, columns of a vector, rows of the linear program
+constexpr double BIG = 1e5;                                 // most a rule's price can be
+
+/// The linear program behind the ceiling: a revised simplex with the inverse written out. Rows are the
+/// rules, then the sockets, then one per choice. Its answer is only used as a source of prices, and
+/// the ceiling is worked out from those afterwards, so an inaccuracy here can't break a proof.
+struct Simplex {
+    int m = 0, R = 0;
+    alignas(64) double inv[MAXR][MAXR];
+    alignas(64) double x[MAXR], y[MAXR];
+    int tag[MAXR];
+    bool must[MAXR];
+
+    void start(int m_, int blocks, const double* rhs, double pool, const bool* must_) {
+        m = m_; R = m + 1 + blocks;
+        for (int i = 0; i < R; i++) { std::fill(inv[i], inv[i] + (R + 7) / 8 * 8, 0.0); inv[i][i] = 1; tag[i] = -1; y[i] = 0; must[i] = false; }
+        for (int c = 0; c < m; c++) {
+            if (rhs[c] <= 0) { inv[c][c] = -1; x[c] = -rhs[c]; }
+            else { x[c] = rhs[c]; y[c] = -BIG; }
+        }
+        x[m] = pool;
+        for (int b = 0; b < blocks; b++) { x[m + 1 + b] = 1; if ((must[m + 1 + b] = must_[b])) y[m + 1 + b] = -BIG; }
+    }
+    /// Brings a column in if that improves the answer.
+    bool enter(const double* a, double cost, int t, double tol) {
+        double gain = cost;
+        for (int i = 0; i < R; i++) gain -= y[i] * a[i];
+        if (!(gain > tol)) return false;
+        alignas(64) double d[MAXR];
+        int r = -1; double best = INF;
+        for (int i = 0; i < R; i++) {
+            double s = 0;
+            for (int j = 0; j < R; j++) s += inv[i][j] * a[j];
+            d[i] = s;
+        }
+        for (int i = 0; i < R; i++)
+            if (d[i] > 1e-9) {
+                double q = x[i] / d[i];
+                if (q < best - 1e-12 || (q <= best + 1e-12 && d[i] > d[r])) { best = std::min(best, q); r = i; }
+            }
+        if (r < 0) return false;
+        double theta = std::max(0.0, x[r] / d[r]), p = 1 / d[r], up = gain * p;
+        for (int j = 0; j < R; j++) y[j] += up * inv[r][j];
+        for (int j = 0; j < R; j++) inv[r][j] *= p;
+        for (int i = 0; i < R; i++) {
+            if (i == r) continue;
+            double f = d[i];
+            if (f == 0) continue;
+            for (int j = 0; j < R; j++) inv[i][j] -= f * inv[r][j];
+            x[i] = std::max(0.0, x[i] - theta * f);
+        }
+        x[r] = theta; tag[r] = t;
+        return true;
+    }
+    /// Prices must not have the wrong sign, nor be above BIG. True if one had to be put right.
+    bool fix_signs(double tol) {
+        alignas(64) double a[MAXR] = {};
+        for (int i = 0; i < R; i++) {
+            if (i < m) {
+                if (y[i] > tol) { a[i] = -1; if (enter(a, 0, -1, tol)) return true; a[i] = 0; }
+                else if (y[i] < -BIG - tol) { a[i] = 1; if (enter(a, -BIG, -1, tol)) return true; a[i] = 0; }
+            } else if (must[i]) {
+                if (y[i] < -BIG - tol) { a[i] = 1; if (enter(a, -BIG, -1, tol)) return true; a[i] = 0; }
+            } else if (y[i] < -tol) { a[i] = 1; if (enter(a, 0, -1, tol)) return true; a[i] = 0; }
+        }
+        return false;
+    }
+};
+
+struct Bound {
+    double L = INF;                                         // the ceiling, scaled
+    alignas(64) double ext[MAXD] = {};                      // 1, a price per rule, the value of a socket
+    std::vector<std::pair<int, double>> jewels;             // how many of each jewel the linear program would use
+};
+
+struct Stats {                                              // for --stats
+    std::atomic<long> scans{0}, lps{0}, nodes{0}, leaves{0}, steps{0}, unsure{0}, fills{0}, tries{0}, refused{0}, accepted{0}, moves{0};
+};
+inline Stats stats;
+
+// =================================================================== the search itself
+class Search {
+public:
+    struct Row { i64 a[NS] = {}; i64 b = 0; bool raw = false; };                        // sum of a x stat >= b, in tenths
+
+    const Engine& eng; const Ask& ask;
+    const bool real;                                        // no rounding at all: for the "before rounding" ceilings
+    const int threads;
+    Units goal;
+    std::vector<Row> rows, given;                           // given: those that don't come from the ask
+    Clock::time_point deadline;
+    std::atomic<int> helpers{0};                            // threads that are out hunting: that many workers of run() take a break
+
+    bool found = false, impossible = false;
+    Slots best; double value = 0;                           // in goal units
+    double bound = INF;                                     // nothing beats this
+    std::function<void(const Slots&, double)> on_better;    // called with every build that beats the last, under the lock
+
+    Search(const Engine& e, const Ask& a, bool real_, int threads_, Clock::time_point end, const Units& g, const std::vector<Row>& more = {})
+        : eng(e), ask(a), real(real_), threads(threads_), goal(g), rows(more), given(more), deadline(end) { prepare(); }
+
+    /// The ceiling with nothing decided yet, in goal units. False if the rules can't be met.
+    bool ceiling() {
+        if (impossible) return false;
+        root_bound();
+        if (root.L * gs + extra < lowest) { impossible = true; return false; }
+        bound = std::min(bound, real ? root.L * gs + extra : std::floor((root.L + slip) * gs));
+        return true;
+    }
+
+    struct Hunt;
+    /// Finds the best build. start: one that is already known, to be beaten.
+    void solve(const Slots* start = nullptr, double start_value = 0);
+    /// Takes a build that something else found.
+    void offer(const Slots& b, double got) {
+        std::lock_guard l(lock);
+        if (found && got <= value) return;
+        found = true; best = b; value = got;
+        if (next(got) > need.load()) set_need(next(got));
+        if (value >= bound) stop = true;                    // it can't get any better
+        if (on_better) on_better(b, got);
+    }
+    bool late() const { return stop.load(std::memory_order_relaxed) || Clock::now() > deadline; }
+    bool out_of_time() { if (late()) stop = true; return stop.load(std::memory_order_relaxed); }
+    bool proven() const { return impossible || (found && value >= bound); }
+
+private:
+    struct alignas(64) Variant {                            // an item with a level and a modifier
+        double x[16] = {};                                  // ten times each stat, not rounded yet
+        int item = 0, level = 0, at = 0, sockets = 0, block = 0, sub = 0;                // at: index of the level
+        int mod = -1, faction = -1, gives = -1;
+        uint8_t need = 0, bars = 6;                         // Atlantean: stats that must come from the enchant or the jewels,
+        bool plain = true;                                  //   and the one that must not. plain: not Atlantean
+    };
+    struct alignas(64) Charm { double x[16] = {}; int id = -1; uint8_t mask = 0; bool removes = false; };   // an enchant at some level
+    struct Cand {                                           // a piece that made the shortlist
+        int variant, enchant, block, name, sub, magic, style, sockets, type;
+        bool tmpl, picky; uint8_t need, bars;               // picky: only works with the right jewels on it
+        uint16_t edge;                                      // stats that sit right on a tenth, so noise can cost 0.1
+        double x[NS];                                       // stats in tenths, without the jewels
+        double part[4][NS];                                 // what the site adds up: before the jewels, enchant, modifier, faction
+    };
+    struct Jewel { Socketed def; double v[NS]; int x[NS]; uint8_t mask; };
+    enum Block { B_CHEST, B_LEGS, B_SHIELD, B_REST, B_FORCED };                          // B_FORCED.. : one accessory slot each
+    static constexpr int BLOCKS = 7;
+
+    int m = 0;                                              // how many rules
+    int D = 0, stride = 0;                                  // a piece as a vector: goal, rules, sockets, then a column per stat where
+    int lesses = 0, less_stat[NS] = {};                     //   noise can help. stride: its length, rounded up to 8
+    double gs = 1, rs[MAXM], rhs[MAXM], extra = 0, lowest = 0;
+    double slip = 1e-9;                                     // room for float noise in a ceiling. Goals are whole numbers, so it can be generous
+    alignas(64) double A[MAXM][16] = {}, G[16] = {};        // scaled
+    // The site counts at most 6 warding and 5 insanity. The rows can't say that, so they hold what these are worth at best.
+    bool capped[2] = {}; double cap[2] = {};                // warding, insanity: can there be more than that? In tenths
+    double worth_of[MAXM + 1][2] = {};                      // what a tenth is worth in each row as long as it counts. The rows can have less, see scale_rows
+    unsigned less = 0, relevant = 0;                        // stats where showing less can help; stats that matter
+    int slots_in[BLOCKS] = {}; bool must[BLOCKS] = {};
+    std::vector<int> block_of;                              // per item, -1 if not allowed
+    std::vector<Variant> variants;
+    std::vector<std::vector<Charm>> charms;                 // per level; the last one is for shields: no enchant
+    std::map<std::array<int, 4>, int> by_def;               // gem, tier, fused with, its tier: which jewel
+    std::vector<Jewel> jewels; Table JU, JX;                // JU: each jewel as goal, rules, 0. JX: its stats
+    std::vector<int> masks_used; int most_picky = 0;
+    std::vector<int> jcore;                                 // the pool without jewels that never beat another, noise aside
+    std::vector<int> jwide;                                 // the same for the pool and what picky pieces can use
+    /// What jewels can add up to in a row, in steps of `1 / per`. next[k]: the least of those that is at least k. After the table: anything.
+    struct Sums { double per = 0; std::vector<int> next; } sums_of[MAXD];                // per 0: no use
+    std::vector<int> jall, jpool;                           // jewels in play: for picky pieces, and for the rest
+    std::vector<Cand> cands; Table U;                       // U: each candidate as goal, rules, sockets
+    struct Brief { int name, group; uint8_t sub, sockets, need, bars; bool picky, typed; };     // the little that the inner loops ask of it, close together
+    std::vector<Brief> brief;                               // group: two of a group can't be worn together. typed: Arcanium or fighting style
+    Bound root; double root_block[BLOCKS] = {}, root_pair = 0; std::vector<double> root_v, root_mask;
+
+    std::atomic<double> need{-INF}, bar{-INF};              // a build has to reach this to be of interest; the same as a ceiling, scaled
+    void set_need(double goal_) { need = goal_; bar = bar_of(goal_); }
+    std::atomic<bool> stop{false};
+    long patience = std::numeric_limits<long>::max();       // steps to spend on filling the slots of one set of pieces. Only the hunt gives up early
+    std::mutex lock;
+
+    double next(double v) const { return real ? v + std::max(1e-6, std::fabs(v) * 1e-7) : v + 1; }
+    bool hopeless(double L, double bar) const { return L < bar; }
+
+    // --------------------------------------------------------------- setting up
+    void prepare() {
+        const Units ep = ep_units(eng);
+        auto rule = [&](const Units& u, int sign, i64 b, bool raw = false) {
+            Row r; r.raw = raw; r.b = b;
+            for (int s = 0; s < NS; s++) r.a[s] = sign * u.k[s];
+            rows.push_back(r);
+        };
+        auto only = [](int s) { Units u; u.k[s] = 1; return u; };
+        for (auto [s, v] : ask.low.v)
+            if (s == EP) rule(ep, 1, ep_limit(ep.per, v, true));
+            else rule(only(s), 1, i64(std::ceil(v * 10 - 1e-6)));
+        for (auto [s, v] : ask.high.v)
+            if (s == EP) rule(ep, -1, -ep_limit(ep.per, v, false));
+            else rule(only(s), -1, -i64(std::floor(v * 10 + 1e-6)));
+        if (std::isfinite(ask.drawback) && ask.drawback > 0) rule(only(DRA), -1, -i64(std::floor(ask.drawback * 10 + 1e-6)));
+        if (ask.atlantean()) {
+            Row r; r.raw = true; r.a[INS] = -1; r.a[WAR] = ask.warded; r.b = -10 * i64(ask.insanity);
+            rows.push_back(r);
+        }
+        m = int(rows.size());
+        if (m > MAXM) die("Too many rules at once.");
+
+        for (int s = 0; s < WAR; s++) {
+            bool neg = goal.k[s] < 0, any = goal.k[s] != 0;
+            for (auto& r : rows) { neg |= r.a[s] < 0; any |= r.a[s] != 0; }
+            if (neg) less |= 1u << s;
+            if (any) relevant |= 1u << s;
+        }
+        if (!real) for (int s = 0; s < WAR; s++) if (less >> s & 1) less_stat[lesses++] = s;
+        D = m + 2 + lesses; stride = (D + 7) / 8 * 8;
+        place_items();
+        if (impossible) return;
+        make_variants();
+        make_jewels();
+        scale_rows();
+    }
+
+    bool allowed(const Item& it, int id) const {
+        if (ask.ban.count(id) || (it.kind == SHIELD && !ask.shields)) return false;
+        if (it.type != NORMAL) {
+            if (!ask.class_gear) return false;
+            const auto& mine = it.type == ARCANIUM ? ask.magics : ask.styles;
+            if ((it.type == ARCANIUM || it.type == STRENGTH) && mine) {
+                int own = it.type == ARCANIUM ? it.magic : it.style;
+                if (it.tmpl ? !mine->empty() : std::find(mine->begin(), mine->end(), own) == mine->end()) return false;
+            }
+        }
+        auto levels = eng.item_levels(it);
+        if (levels.empty()) return false;
+        Bag top = eng.item_stats(it, levels[0]);
+        return !(top.get(DRA) > ask.drawback || (top.get(INS) > 0 && !ask.atlantean()));
+    }
+
+    /// Decides which slot each item can go in. A forced item gets a slot to itself.
+    void place_items() {
+        slots_in[B_CHEST] = slots_in[B_LEGS] = 1; slots_in[B_SHIELD] = ask.shields; slots_in[B_REST] = 3;
+        std::map<int, std::set<int>> wanted;                // by name; asking for the same name twice means both must hold
+        for (auto& ids : ask.force) {
+            if (ids.empty()) { impossible = true; return; }
+            int name = eng.items[*ids.begin()].name_id;
+            auto [at, fresh] = wanted.emplace(name, ids);
+            if (!fresh) std::erase_if(at->second, [&](int i) { return !ids.count(i); });
+        }
+        std::map<int, int> own; int forced = 0, subs[3] = {};
+        bool taken[4] = {};
+        for (auto& [name, ids] : wanted) {
+            if (ids.empty()) { impossible = true; return; }
+            const Item& it = eng.items[*ids.begin()];
+            int b = it.kind == CHEST ? B_CHEST : it.kind == LEGS ? B_LEGS : it.kind == SHIELD ? B_SHIELD : B_FORCED + forced;
+            if (it.kind == ACC) {
+                if (++forced > 3 || (it.sub && ++subs[it.sub] > 1)) { impossible = true; return; }
+                slots_in[b] = 1; slots_in[B_REST]--;
+            } else if (taken[it.kind] || !slots_in[b]) { impossible = true; return; }
+            else taken[it.kind] = true;
+            must[b] = true; own[name] = b;
+        }
+        block_of.assign(eng.items.size(), -1);
+        for (size_t i = 0; i < eng.items.size(); i++) {
+            const Item& it = eng.items[i];
+            if (!allowed(it, int(i))) continue;
+            int b = it.kind == CHEST ? B_CHEST : it.kind == LEGS ? B_LEGS : it.kind == SHIELD ? B_SHIELD : B_REST;
+            auto at = own.find(it.name_id);
+            if (at != own.end()) b = wanted[it.name_id].count(int(i)) ? at->second : -1;
+            else if (must[b] || (b == B_REST && it.sub && subs[it.sub])) b = -1;
+            block_of[i] = b;
+        }
+        for (int b = 0; b < BLOCKS; b++)
+            if (must[b] && std::find(block_of.begin(), block_of.end(), b) == block_of.end()) impossible = true;
+    }
+
+    static void tenfold(const Bag& b, double* x) { for (int s = 0; s < NS; s++) x[s] = 10.0 * b.v[s]; }
+    uint8_t mask_of(const double* x) const {
+        uint8_t k = 0;
+        for (size_t i = 0; i < eng.missing.size(); i++) if (x[eng.missing[i]] != 0) k |= uint8_t(1 << i);
+        return k;
+    }
+
+    void make_variants() {
+        std::map<int, int> level_at;
+        for (size_t i = 0; i < eng.items.size(); i++) {
+            if (block_of[i] < 0) continue;
+            const Item& it = eng.items[i];
+            auto levels = eng.item_levels(it);
+            Bag top = eng.item_stats(it, levels[0]);
+            bool negative = false;
+            for (int k = 0; k < top.n; k++) negative |= top.v[top.order[k]] < 0;
+            if (!less && !negative) levels.resize(1);       // with a maximum, weaker can be better
+            for (int lv : levels) {
+                Bag base = eng.item_stats(it, lv);
+                Variant v;
+                v.item = int(i); v.level = lv; v.sockets = it.sockets; v.block = block_of[i]; v.sub = it.sub;
+                v.at = level_at.emplace(lv, int(level_at.size())).first->second;
+                auto add = [&](const Bag& extra_, int mod, int faction) {
+                    Variant w = v; Bag t = base; t.add(extra_);
+                    tenfold(t, w.x); w.mod = mod; w.faction = faction; w.sockets += mod == eng.gilded;
+                    variants.push_back(w);
+                    return &variants.back();
+                };
+                add({}, -1, -1);
+                bool can_atlantean = false;
+                for (int id : it.valid) {
+                    if (id >= 100) add(eng.faction_stats(id - 100, lv), -1, id - 100);
+                    else if (id == eng.atlantean) can_atlantean = ask.atlantean();
+                    else add(eng.modifier_stats(id, base, lv), id, -1);
+                }
+                if (!can_atlantean) continue;
+                uint8_t have = mask_of(base.v), all = uint8_t((1 << eng.missing.size()) - 1);
+                for (int f = -1; f < int(eng.factions.size()); f++) {
+                    if (f >= 0 && std::find(it.valid.begin(), it.valid.end(), 100 + f) == it.valid.end()) continue;
+                    Bag extra_ = f >= 0 ? eng.faction_stats(f, lv) : Bag{};
+                    for (int k = 0; k <= int(eng.missing.size()); k++) {                 // one per stat it could give, then the fallback
+                        bool last = k == int(eng.missing.size());
+                        if (!last && (have >> k & 1)) continue;
+                        int s = last ? POW : eng.missing[k];
+                        Bag g = extra_; g.add(s, eng.essence(s, lv)); g.add(INS, 1);
+                        Variant* w = add(g, eng.atlantean, f);
+                        w->plain = false; w->gives = s; w->bars = last ? 6 : uint8_t(k);
+                        w->need = uint8_t(~have & (last ? all : (1 << k) - 1) & all);
+                        most_picky = std::max(most_picky, w->sockets);
+                    }
+                }
+            }
+        }
+        charms.resize(level_at.size() + 1);
+        charms.back().push_back({});
+        for (auto [lv, at] : level_at) {
+            charms[at].push_back({});
+            for (size_t e = 0; e < eng.enchants.size(); e++) {
+                Charm c; Bag b = eng.enchant_stats(int(e), lv);
+                tenfold(b, c.x); c.id = int(e); c.mask = mask_of(b.v); c.removes = eng.enchants[e].removes_atlantean;
+                charms[at].push_back(c);
+            }
+        }
+        for (auto& v : variants) if (v.block == B_SHIELD) v.at = int(charms.size()) - 1;
+    }
+
+    void make_jewels() {
+        // Tiers scale every stat up, so only the best one matters, unless less can be better. (At very low
+        // levels a bad jewel can round to nothing, which Atlantean would notice.)
+        int worst = less || (ask.atlantean() && eng.level < 50) ? 0 : ask.tier;
+        std::map<std::array<int, NS>, int> seen;
+        auto add = [&](const Socketed& s) {
+            Jewel j; Bag b = eng.jewel(s); std::array<int, NS> key{}; bool any = false;
+            for (int k = 0; k < NS; k++) { j.v[k] = b.v[k]; key[k] = j.x[k] = int(std::lround(b.v[k] * 10)); any |= key[k] != 0; }
+            if (!any || b.v[DRA] > ask.drawback) return;
+            auto [at, fresh] = seen.emplace(key, int(jewels.size()));
+            by_def[{s.gem, s.tier, s.fused, s.fused < 0 ? 0 : s.fused_tier}] = at->second;
+            if (!fresh) return;
+            j.def = s; j.mask = mask_of(b.v);
+            jewels.push_back(j);
+        };
+        for (int a = 0; a < int(eng.gems.size()); a++) {
+            for (int t = ask.tier; t >= worst; t--) add({a, t, -1, 5});
+            for (int b = a; b < int(eng.gems.size()); b++)
+                for (int t = ask.tier; t >= worst; t--) for (int u = ask.tier; u >= worst; u--) add({a, t, b, u});
+        }
+    }
+
+    void scale_rows() {
+        // The site caps warding and insanity. min(x, cap) is at most x, and at least x * cap / most.
+        double most[2] = {}, per_kind[2][BLOCKS] = {};
+        cap[0] = 10.0 * eng.cap_warding; cap[1] = 10.0 * eng.cap_insanity;
+        double ward = 0;
+        for (auto& c : charms) for (auto& e : c) ward = std::max(ward, e.x[WAR]);
+        for (auto& v : variants) {
+            per_kind[0][v.block] = std::max(per_kind[0][v.block], v.x[WAR] + (v.block == B_SHIELD ? 0 : ward));
+            per_kind[1][v.block] = std::max(per_kind[1][v.block], v.x[INS]);
+        }
+        for (int k = 0; k < 2; k++) { for (int b = 0; b < BLOCKS; b++) most[k] += slots_in[b] * per_kind[k][b]; capped[k] = most[k] > cap[k]; }
+        auto weight = [&](i64 a, int s, bool raw) {
+            if (a >= 0 || raw || s < WAR || s == DRA) return double(a);
+            double top = most[s - WAR], c = cap[s - WAR];
+            return double(a) * (top > c ? c / top : 1.0);
+        };
+        double slack = ask.shields ? 6 : 5;                 // before rounding: the site can show this many tenths less
+        auto leeway = [&](const i64* a) { double v = 0; for (int s = 0; s < WAR; s++) if (a[s] < 0) v -= double(a[s]) * slack; return real ? v : 0.0; };
+        double big = 0, g[NS];
+        for (int s = 0; s < NS; s++) g[s] = weight(goal.k[s], s, false);
+        auto size = [&](const double* a) {                  // how much a typical jewel moves this row
+            double v = 0;
+            for (auto& j : jewels) { double t = 0; for (int s = 0; s < NS; s++) t += a[s] * j.x[s]; v = std::max(v, std::fabs(t)); }
+            if (v == 0) for (auto& w : variants) { double t = 0; for (int s = 0; s < NS; s++) t += a[s] * w.x[s]; v = std::max(v, std::fabs(t)); }
+            return v > 0 ? v : 1.0;
+        };
+        gs = size(g); extra = leeway(goal.k);
+        if (!real) slip = std::max(1e-3 / gs, 1e-7);
+        for (int s = 0; s < NS; s++) G[s] = g[s] / gs;
+        for (int c = 0; c < m; c++) {
+            double a[NS];
+            for (int s = 0; s < NS; s++) a[s] = weight(rows[c].a[s], s, rows[c].raw);
+            rs[c] = size(a); rhs[c] = (double(rows[c].b) - leeway(rows[c].a)) / rs[c];
+            for (int s = 0; s < NS; s++) A[c][s] = a[s] / rs[c];
+        }
+        for (int k = 0; k < 2; k++) for (int c = 0; c <= m; c++) worth_of[c][k] = c ? double(rows[c - 1].a[WAR + k]) / rs[c - 1] : double(goal.k[WAR + k]) / gs;
+        JU.assign(jewels.size() * stride, 0); JX.assign(jewels.size() * 16, 0);
+        for (size_t j = 0; j < jewels.size(); j++) std::copy(jewels[j].v, jewels[j].v + NS, &JX[j * 16]);
+        std::set<int> masks;
+        for (size_t j = 0; j < jewels.size(); j++) {
+            double x[NS]; for (int s = 0; s < NS; s++) x[s] = jewels[j].x[s];
+            vector_of(x, 0, 0, &JU[j * stride]);
+            masks.insert(jewels[j].mask); jall.push_back(int(j)); jpool.push_back(int(j));
+        }
+        masks_used.assign(masks.begin(), masks.end());
+        // The least the goal could be, for telling "impossible" from "bad"
+        double low[BLOCKS] = {}, low_charm = 0, low_jewel = 0, socks = 0;
+        auto worth = [&](const double* x) { double t = 0; for (int s = 0; s < NS; s++) t += g[s] * x[s]; return t; };
+        for (auto& c : charms) for (auto& e : c) low_charm = std::min(low_charm, worth(e.x));
+        for (auto& v : variants) { low[v.block] = std::min(low[v.block], worth(v.x)); socks = std::max(socks, double(v.sockets)); }
+        for (size_t j = 0; j < jewels.size(); j++) low_jewel = std::min(low_jewel, JU[j * stride] * gs);
+        for (auto k : goal.k) big += std::fabs(double(k));
+        lowest = -1 - 6 * big;                              // rounding: up to a tenth per slot
+        for (int b = 0; b < BLOCKS; b++) lowest += slots_in[b] * (low[b] + low_charm + socks * low_jewel);
+        lowest = std::floor(lowest);
+    }
+
+    /// Corrects a total for the caps, once it is known how much warding and insanity there is.
+    void apply_caps(const double* x, double* u) const {
+        for (int k = 0; k < 2; k++) if (capped[k]) for (int c = 0; c <= m; c++)
+            if (!c || !rows[c - 1].raw) u[c] += worth_of[c][k] * std::min(x[WAR + k], cap[k]) - (c ? A[c - 1] : G)[WAR + k] * x[WAR + k];
+    }
+    void vector_of(const double* x, double sockets, unsigned edge, double* out) const {
+        auto times = [&](const double* a) { double t = 0; for (int s = 0; s < NS; s++) t += a[s] * x[s]; return t; };
+        out[0] = times(G);
+        for (int c = 0; c < m; c++) out[1 + c] = times(A[c]);
+        out[m + 1] = sockets;
+        for (int q = 0; q < lesses; q++) out[m + 2 + q] = edge >> less_stat[q] & 1;
+        for (int k = D; k < stride; k++) out[k] = 0;
+    }
+
+    // --------------------------------------------------------------- the best jewels for a picky piece
+    struct Fills {
+        const Search& S;
+        alignas(64) double V[64]; int arg[64];              // the best jewel for each set of stats it brings
+        u64 now = 0;                                        // goes up with every new set of prices; what has an older stamp is out of date
+        explicit Fills(const Search& s) : S(s) {}
+        void reset(const std::vector<int>& list, const double* v) {
+            std::fill(V, V + 64, -INF); now++;
+            for (int j : list) if (int k = S.jewels[j].mask; v[j] > V[k]) { V[k] = v[j]; arg[k] = j; }
+        }
+        // most[bars][k]: the best jewel that brings the stats in k, or more, and not the one in bars. Bringing more never hurts.
+        alignas(64) double most[7][64]; u64 fresh[7] = {};
+        const double* most_of(int bars) {
+            double* t = most[bars];
+            if (fresh[bars] == now) return t;
+            fresh[bars] = now;
+            V8 x[8];
+            for (int i = 0; i < 8; i++) x[i] = load(V + 8 * i);
+            const V8 none = all(-INF);
+            if (bars < 3) for (auto& v : x) v = with_lanes(v, none, bars);
+            else if (bars < 6) for (int i = 0; i < 8; i++) if (i >> (bars - 3) & 1) x[i] = none;
+            for (int bit = 1; bit < 8; bit *= 2) for (int i = 0; i < 8; i++) if (!(i & bit)) x[i] = larger(x[i], x[i | bit]);
+            for (int i = 0; i < 8; i++) {
+                V8 v = x[i];
+                v = larger(v, __builtin_shufflevector(v, v, 1, 1, 3, 3, 5, 5, 7, 7));
+                v = larger(v, __builtin_shufflevector(v, v, 2, 3, 2, 3, 6, 7, 6, 7));
+                v = larger(v, __builtin_shufflevector(v, v, 4, 5, 6, 7, 4, 5, 6, 7));
+                store(t + 8 * i, v);
+            }
+            return t;
+        }
+        /// v, but with those of `other` in the places whose number has this bit
+        static V8 with_lanes(V8 v, V8 other, int bit) {
+            if (bit == 0) return __builtin_shufflevector(v, other, 0, 9, 2, 11, 4, 13, 6, 15);
+            if (bit == 1) return __builtin_shufflevector(v, other, 0, 1, 10, 11, 4, 5, 14, 15);
+            return __builtin_shufflevector(v, other, 0, 1, 2, 3, 12, 13, 14, 15);
+        }
+        // Pieces need at most three stats nearly always. Then there are only 8 subsets of those to keep apart, which
+        // fit in one vector: t[sockets][subset] is the most that many jewels can add if they bring that subset.
+        struct Subsets { alignas(64) double t[7][8], P[8]; int bits[8], size; };
+        void subsets(int bars, int need, Subsets& f) {
+            const double* best = most_of(bars);
+            f.size = 1; f.bits[0] = 0;
+            for (int left = need; left; left &= left - 1, f.size *= 2) for (int p = 0; p < f.size; p++) f.bits[p + f.size] = f.bits[p] | (left & -left);
+            for (int p = 0; p < 8; p++) f.P[p] = p < f.size ? best[f.bits[p]] : -INF;
+            std::fill(f.t[0], f.t[0] + 8, -INF); f.t[0][0] = 0;
+            for (int s = 1; s <= S.most_picky; s++) {
+                const V8 old = load(f.t[s - 1]); V8 top = old;
+                for (int p = 0; p < f.size; p++) top = larger(top, all(f.P[p]) + without(old, p));
+                store(f.t[s], top);
+            }
+        }
+        struct alignas(64) Few { double full[7]; u64 stamp = 0; };                       // the last number of each row of t
+        Few few[127];                                       // for bars < 6 only earlier stats can be needed: 1 + 2 + .. + 32, then 64
+        static bool is_few(int need) { return std::popcount(unsigned(need)) <= 3; }
+        const Few& few_of(int bars, int need) {
+            Few& f = few[(1 << bars) - 1 + need];
+            if (f.stamp == now) return f;
+            f.stamp = now;
+            Subsets x; subsets(bars, need, x);
+            for (int s = 0; s <= S.most_picky; s++) f.full[s] = x.t[s][x.size - 1];
+            return f;
+        }
+        // The same for any number of stats: T[bars][sockets][stats still needed]
+        alignas(64) double T[7][7][64]; u64 stamp[7] = {};
+        auto& table(int bars) {
+            auto& t = T[bars];
+            if (stamp[bars] == now) return t;
+            stamp[bars] = now;
+            const int size = std::max(8, 1 << S.eng.missing.size());
+            std::fill(t[0], t[0] + 64, -INF); t[0][0] = 0;
+            const double* best = most_of(bars); int useful[64], n_useful = 0;
+            for (int k : S.masks_used) {                    // only those that no jewel beats while bringing more
+                bool fine = V[k] != -INF && !(bars < 6 && (k >> bars & 1));
+                for (int b = 0; b < 6 && fine; b++) fine = (k >> b & 1) || best[k | 1 << b] < V[k];
+                if (fine) useful[n_useful++] = k;
+            }
+            for (int s = 1; s <= S.most_picky; s++) {
+                std::copy(t[s - 1], t[s - 1] + size, t[s]);
+                for (int q = 0; q < n_useful; q++) {
+                    const int k = useful[q];
+                    // t[s][n] = max(t[s][n], V[k] + t[s - 1][n without k]), eight at a time
+                    const V8 gain = all(V[k]);
+                    for (int n = 0; n < size; n += 8)
+                        store(&t[s][n], larger(load(&t[s][n]), gain + without(load(&t[s - 1][n & ~k & ~7]), k)));
+                }
+            }
+            return t;
+        }
+        double value(int bars, int sockets, int need) {
+            return is_few(need) ? few_of(bars, need).full[sockets] : table(bars)[sockets][need];
+        }
+        void pick(int bars, int sockets, int need, std::vector<int>& out) {
+            if (is_few(need)) {
+                Subsets f; subsets(bars, need, f);
+                int n = f.size - 1;
+                for (int s = sockets; s > 0; s--) {
+                    if (f.t[s][n] == f.t[s - 1][n]) continue;
+                    for (int p = 0; p < f.size; p++) {
+                        if (f.P[p] == -INF || f.P[p] + f.t[s - 1][n & ~p] != f.t[s][n]) continue;
+                        for (int k : S.masks_used) if (V[k] == f.P[p] && !(f.bits[p] & ~k) && !(bars < 6 && (k >> bars & 1))) { out.push_back(arg[k]); break; }
+                        n &= ~p; break;
+                    }
+                }
+                return;
+            }
+            auto& t = table(bars);
+            for (int s = sockets; s > 0; s--) {
+                if (t[s][need] == t[s - 1][need]) continue;
+                for (int k : S.masks_used) {
+                    if ((bars < 6 && (k >> bars & 1)) || V[k] == -INF || V[k] + t[s - 1][need & ~k] != t[s][need]) continue;
+                    out.push_back(arg[k]); need &= ~k; break;
+                }
+            }
+        }
+    };
+
+    void weights(const double* ext, double* w) const {
+        for (int s = 0; s < 16; s++) w[s] = G[s];
+        for (int c = 0; c < m; c++) for (int s = 0; s < 16; s++) w[s] += ext[1 + c] * A[c][s];
+    }
+    void price_edges(double* ext, const double* w) const { for (int q = 0; q < lesses; q++) ext[m + 2 + q] = std::max(0.0, -w[less_stat[q]]); }
+    double noise(unsigned edge, const double* w) const {    // most that showing a tenth less could gain
+        double v = 0;
+        for (unsigned k = edge & less; k; k &= k - 1) v += std::max(0.0, -w[std::countr_zero(k)]);
+        return v;
+    }
+
+    // --------------------------------------------------------------- finding the prices
+    /// price(ext, w, fills, vals) works out the best choice per block; column(b, out) writes it as a vector.
+    /// part: while this is true, price only looks at the most promising pieces, which is quick but proves nothing.
+    template <class Price, class Column>
+    bool find_prices(double base, const double* need_rows, double pool, int blocks, const bool* must_, const std::vector<int>& list,
+                     bool fills, Price price, Column column, Bound& out, Simplex& lp, double* jv, Fills& F, double bar, bool whole = false, bool* part = nullptr) {
+        constexpr double tol = 1e-8;
+        lp.start(m, blocks, need_rows, pool, must_);
+        out.L = INF;
+        alignas(64) double ext[MAXD] = {}, w[16], a[MAXR] = {};
+        double vals[20]; const bool quick = part && *part;
+        stats.lps.fetch_add(1, std::memory_order_relaxed);
+        for (int round = 0; round < 500; round++) {
+            double socket = 0;
+            for (int k = 0; k < 300; k++) {                 // the cheap columns first
+                if (lp.fix_signs(tol)) continue;
+                ext[0] = 1;
+                for (int c = 0; c < m; c++) ext[1 + c] = std::max(0.0, -lp.y[c]);
+                for (int k = m + 1; k < D; k++) ext[k] = 0;
+                int top = -1; double most = 0;
+                for (int j : list) { double v = jv[j] = dot(&JU[size_t(j) * stride], ext, stride); if (v > most) { most = v; top = j; } }
+                socket = std::max(most, lp.y[m]);
+                if (top < 0 || !(most - lp.y[m] > tol)) break;
+                std::fill(a, a + lp.R, 0.0);
+                const double* u = &JU[size_t(top) * stride];
+                for (int c = 0; c < m; c++) a[c] = u[1 + c];
+                a[m] = 1;
+                if (!lp.enter(a, u[0], top, tol)) break;
+            }
+            ext[m + 1] = socket;
+            weights(ext, w); price_edges(ext, w);
+            if (fills) {
+                if (&list != &jall) for (int j : jall) jv[j] = dot(&JU[size_t(j) * stride], ext, stride);
+                F.reset(jall, jv);
+            }
+            price(ext, w, F, vals);
+            const bool sure = !quick || !*part;
+            double L = base + pool * socket;
+            for (int c = 0; c < m; c++) L -= ext[1 + c] * need_rows[c];
+            for (int b = 0; b < blocks; b++) L += must_[b] ? vals[b] : std::max(0.0, vals[b]);
+            if (sure && L < out.L) { out.L = L; std::copy(ext, ext + MAXD, out.ext); }
+            if (sure && !whole && hopeless(L, bar)) return false;
+            bool moved = false;
+            for (int b = 0; b < blocks; b++) {
+                if (vals[b] == -INF || !(vals[b] - lp.y[m + 1 + b] > tol)) continue;
+                alignas(64) double u[MAXD];
+                column(b, u);                               // goal, rules, sockets
+                std::fill(a, a + lp.R, 0.0);
+                for (int c = 0; c < m; c++) a[c] = u[1 + c];
+                a[m] = -u[m + 1]; a[m + 1 + b] = 1;
+                moved |= lp.enter(a, u[0], -1, tol);
+            }
+            if (!moved && sure) break;
+            if (quick) *part = moved;                       // settled: now look at everything
+        }
+        if (whole && hopeless(out.L, bar)) return false;
+        out.jewels.clear();
+        for (int i = 0; i < lp.R; i++) if (lp.tag[i] >= 0 && lp.x[i] > 1e-7) out.jewels.emplace_back(lp.tag[i], lp.x[i]);
+        return true;
+    }
+
+    /// The best accessories to add: at most one amulet, one helmet and no name twice.
+    struct Top {
+        struct One { double v = -INF; int name = -1, id = -1; };
+        One other[3], sub[3];
+        void offer(double v, int name, int kind, int id) {
+            if (kind) { if (v > sub[kind].v) sub[kind] = {v, name, id}; return; }
+            if (!(v > other[2].v)) return;
+            int at = other[0].name == name ? 0 : other[1].name == name ? 1 : 2;
+            if (at < 2 && !(v > other[at].v)) return;
+            for (; at > 0 && other[at - 1].v < v; at--) other[at] = other[at - 1];
+            other[at] = {v, name, id};
+        }
+        double bar(int kind) const { return kind ? sub[kind].v : other[2].v; }
+        bool has(int name) const { return other[0].name == name || other[1].name == name || other[2].name == name || sub[1].name == name || sub[2].name == name; }
+        /// The best `count` of them, leaving out a name and a kind. Returns their total.
+        double best(int count, One* out, int& n, int skip_name = -1, int skip_kind = 0) const {
+            One all[5]; int k = 0;
+            for (auto& o : other) if (o.name != skip_name && o.v > 0) all[k++] = o;
+            for (int s = 1; s < 3; s++) if (s != skip_kind && sub[s].name != skip_name && sub[s].v > 0) all[k++] = sub[s];
+            sort_few(all, all + k, [](auto& a, auto& b) { return a.v > b.v; });
+            n = std::min(k, count);
+            double t = 0;
+            for (int i = 0; i < n; i++) { t += all[i].v; if (out) out[i] = all[i]; }
+            return t;
+        }
+    };
+
+    /// Goes through every item + level + modifier + enchant worth at least bar(variant) at these prices.
+    template <class Bar, class Visit>
+    void scan(const double* w, double socket, Fills& F, Bar bar, Visit visit) const {
+        stats.scans.fetch_add(1, std::memory_order_relaxed);
+        std::vector<std::vector<std::pair<double, int>>> order(charms.size());
+        for (size_t l = 0; l < charms.size(); l++) {
+            for (size_t k = 0; k < charms[l].size(); k++) order[l].emplace_back(dot(charms[l][k].x, w, 16), int(k));
+            std::sort(order[l].begin(), order[l].end(), std::greater<>());
+        }
+        double pad = 1e-9;                                  // rounding down can only help where less is better
+        if (!real) for (int s = 0; s < WAR; s++) pad += 2 * std::max(0.0, -w[s]);
+        for (size_t i = 0; i < variants.size(); i++) {
+            const Variant& v = variants[i];
+            double most = dot(v.x, w, 16) + v.sockets * socket + pad;
+            for (auto [gain, k] : order[v.at]) {
+                double limit = bar(v);
+                if (most + gain < limit) break;
+                const Charm& c = charms[v.at][k];
+                int needs = 0;
+                if (!v.plain) {
+                    if (c.removes || (v.bars < 6 && (c.mask >> v.bars & 1))) continue;
+                    needs = v.need & ~c.mask;
+                }
+                alignas(64) double x[16]; unsigned edge = 0;
+                if (real) for (int s = 0; s < 16; s++) x[s] = v.x[s] + c.x[s];
+                else {
+                    double t[16];
+                    for (int s = 0; s < 16; s++) { t[s] = v.x[s] + c.x[s]; x[s] = std::floor(t[s] + 1e-6); }
+                    for (int s = 0; s < WAR; s++) edge |= unsigned(std::fabs(t[s] - std::round(t[s])) < 1e-6) << s;
+                }
+                bool picky = !v.plain && (needs || v.bars < 6);
+                double val = dot(x, w, 16) + (picky ? F.value(v.bars, v.sockets, needs) : v.sockets * socket) + noise(edge, w);
+                if (val >= limit) visit(int(i), k, needs, picky, val, x, edge);
+            }
+        }
+    }
+
+    void root_bound() {
+        struct Pick { int variant, charm; bool picky; int need; double x[16]; unsigned edge; };
+        std::vector<Pick> picks; Pick one[BLOCKS]; Top top;
+        auto simplex = std::make_unique<Simplex>(); auto F = std::make_unique<Fills>(*this);
+        std::vector<int> blocks; bool musts[BLOCKS];
+        for (int b = 0; b < BLOCKS; b++) if (slots_in[b] && std::find(block_of.begin(), block_of.end(), b) != block_of.end()) { musts[blocks.size()] = must[b]; blocks.push_back(b); }
+        std::vector<double> jv(jewels.size());
+        alignas(64) double now[16];
+        auto price = [&](const double* ext, const double* w, Fills& fills, double* vals) {
+            double best_[BLOCKS]; std::fill(best_, best_ + BLOCKS, -INF);
+            picks.clear(); top = Top{};
+            std::copy(w, w + 16, now);
+            scan(w, ext[m + 1], fills, [&](const Variant& v) { return v.block == B_REST ? top.bar(v.sub) : best_[v.block]; },
+                 [&](int i, int k, int needs, bool picky, double val, const double* x, unsigned edge) {
+                     const Variant& v = variants[i];
+                     Pick p{i, k, picky, needs, {}, edge}; std::copy(x, x + 16, p.x);
+                     if (v.block == B_REST) { top.offer(val, eng.items[v.item].name_id, v.sub, int(picks.size())); picks.push_back(p); }
+                     else if (val > best_[v.block]) { best_[v.block] = val; one[v.block] = p; }
+                 });
+            for (size_t b = 0; b < blocks.size(); b++) { int n; vals[b] = blocks[b] == B_REST ? top.best(slots_in[B_REST], nullptr, n) : best_[blocks[b]]; }
+        };
+        auto column = [&](int b, double* out) {
+            std::fill(out, out + MAXD, 0.0);
+            auto add = [&](const Pick& p) {
+                alignas(64) double u[MAXD]; double x[NS];
+                for (int s = 0; s < NS; s++) x[s] = p.x[s] - ((p.edge & less) >> s & 1 && now[s] < 0);
+                const Variant& v = variants[p.variant];
+                vector_of(x, p.picky ? 0 : v.sockets, 0, u);
+                for (int k = 0; k < D; k++) out[k] += u[k];
+                if (!p.picky) return;
+                std::vector<int> js; F->pick(v.bars, v.sockets, p.need, js);
+                for (int j : js) for (int k = 0; k < D; k++) out[k] += JU[size_t(j) * stride + k];
+            };
+            if (blocks[b] != B_REST) return add(one[blocks[b]]);
+            Top::One got[3]; int n; top.best(slots_in[B_REST], got, n);
+            for (int i = 0; i < n; i++) add(picks[got[i].id]);
+        };
+        double socks = 0;
+        find_prices(0, rhs, socks, int(blocks.size()), musts, jall, ask.atlantean(), price, column, root, *simplex, jv.data(), *F, -INF);
+        // Work out once more, at the best prices, what the best choices are worth
+        alignas(64) double w[16]; double vals[BLOCKS];
+        weights(root.ext, w);
+        for (int j : jall) jv[j] = dot(&JU[size_t(j) * stride], root.ext, stride);
+        F->reset(jall, jv.data());
+        price(root.ext, w, *F, vals);
+        for (size_t b = 0; b < blocks.size(); b++) root_block[blocks[b]] = vals[b];
+        int n; root_pair = slots_in[B_REST] ? top.best(slots_in[B_REST] - 1, nullptr, n) : 0;
+        root_v = jv; root_mask.assign(F->V, F->V + 64);
+    }
+
+    // --------------------------------------------------------------- the shortlist
+    void shortlist(double target) {
+        double room = (root.L * gs + extra - target) / gs + slip + 1e-6;
+        jall.clear(); jpool.clear();
+        std::vector<int> every;
+        for (size_t j = 0; j < jewels.size(); j++) every.push_back(int(j));
+        for (int j : every) {
+            if (root.ext[m + 1] - root_v[j] <= room) jpool.push_back(j);
+            if (ask.atlantean() && root_mask[jewels[j].mask] - root_v[j] <= room) jall.push_back(j);
+        }
+        thin_jewels(jpool, false); thin_jewels(jall, true);
+        if (!ask.atlantean()) jall = jpool;
+        std::vector<int> both = jpool;
+        if (!real && ask.atlantean()) { both.insert(both.end(), jall.begin(), jall.end()); std::sort(both.begin(), both.end()); both.erase(std::unique(both.begin(), both.end()), both.end()); }
+        auto harmful = [&](const std::vector<int>& list, unsigned skip) {                // could leaving a socket empty be better?
+            bool worse = list.empty();
+            for (int j : list) for (int c = 0; c <= m; c++) worse |= !(skip >> c & 1) && JU[size_t(j) * stride + c] < 0;
+            return worse;
+        };
+        maxima = 0;
+        for (int c = 1; c <= m; c++) { bool up = false, down = false; for (int j : both) { double v = JU[size_t(j) * stride + c]; up |= v > 0; down |= v < 0; } if (down && !up) maxima |= 1u << c; }
+        if (maxima) {
+            std::vector<int> few = outclass_halves(both, maxima); thin_plainly(few, maxima);
+            make_halves(loose, few, harmful(few, maxima)); lose_halves(loose);
+        }
+        jcore = outclass_halves(jpool, 0); thin_plainly(jcore, 0);
+        jwide = jcore;
+        if (both.size() != jpool.size()) { jwide = outclass_halves(both, 0); thin_plainly(jwide, 0); }
+        make_halves(core, jwide, harmful(jwide, 0)); lose_halves(core);
+        stand_in.assign(jewels.size(), {-1, -1}); empty_half = -1; listable = !real && core.n <= 64;
+        for (int a = 0; a < core.n; a++) if (core.jewel[size_t(a) * core.n + a] == -2) empty_half = a;
+        for (auto* l : {&jpool, &jall}) for (int j : *l) {
+            double least = INF;
+            for (int a = 0; a < core.n; a++) for (int b = a; b < core.n; b++) {
+                const int with = core.jewel[size_t(a) * core.n + b]; if (with < 0) continue;
+                const double *x = &JU[size_t(with) * stride], *y = &JU[size_t(j) * stride]; bool fine = true;
+                for (int c = 0; c <= m && fine; c++) fine = x[c] >= y[c] - 1e-9;
+                if (const double v = dot(x, root.ext, stride); fine && v < least) { least = v; stand_in[j] = {a, b}; }
+            }
+            listable &= least < INF;
+        }
+        for (int c = 0; c <= m; c++) {
+            const i64* a = c ? rows[c - 1].a : goal.k;
+            Sums& out = sums_of[c]; out = {};
+            bool fine = !real, down = false; i64 share = 0; std::set<i64> steps;
+            for (int s = 0; s < WAR; s++) fine &= !a[s] || !(less >> s & 1);             // what looks like too much can pay for helpful noise
+            if (!fine) continue;
+            for (auto* list : {&jpool, &jcore, &jall, &jwide}) for (int j : *list) {
+                i64 v = 0; for (int s = 0; s < NS; s++) v += a[s] * jewels[j].x[s];
+                share = std::gcd(share, v); down |= v < 0; if (v > 0) steps.insert(v);
+            }
+            if (!share) continue;
+            out.per = (c ? rs[c - 1] : gs) / double(share);
+            if (down) continue;
+            const size_t most = 4000; std::vector<bool> can(most, false); can[0] = true;
+            for (i64 v : steps) {
+                const size_t k = size_t(v / share);
+                if (k < most && !can[k]) for (size_t q = k; q < most; q++) if (can[q - k]) can[q] = true;
+            }
+            size_t end = most; while (end && can[end - 1]) end--;                        // from here on every step can be made
+            out.next.assign(end, 0);
+            for (int k = int(end) - 1, up = int(end); k >= 0; k--) out.next[k] = up = can[k] ? k : up;
+            if (end == most) while (!out.next.empty() && out.next.back() == int(end)) out.next.pop_back();
+        }
+
+        unsigned touched = 0, touched_all = 0;              // stats the jewels in play have
+        for (int s = 0; s < WAR; s++) {
+            for (int j : jpool) touched |= unsigned(jewels[j].x[s] != 0) << s;
+            for (int j : jall) touched_all |= unsigned(jewels[j].x[s] != 0) << s;
+        }
+        cands.clear();
+        auto F = std::make_unique<Fills>(*this); alignas(64) double w[16];
+        weights(root.ext, w); F->reset(every, root_v.data());
+        double bars[BLOCKS];
+        for (int b = 0; b < BLOCKS; b++) bars[b] = (b == B_REST ? root_block[b] - root_pair : must[b] ? root_block[b] : std::max(0.0, root_block[b])) - room;
+        scan(w, root.ext[m + 1], *F, [&](const Variant& v) { return bars[v.block]; },
+             [&](int i, int k, int needs, bool picky, double val, const double* x, unsigned edge) {
+                 if (val == -INF) return;
+                 const Variant& v = variants[i]; const Charm& c = charms[v.at][k]; const Item& it = eng.items[v.item];
+                 Cand p{};
+                 p.variant = i; p.enchant = c.id; p.block = v.block; p.name = it.name_id; p.sub = it.sub; p.magic = it.magic; p.style = it.style;
+                 p.sockets = v.sockets; p.type = it.type; p.tmpl = it.tmpl; p.picky = picky; p.need = uint8_t(needs); p.bars = v.plain ? 6 : v.bars;
+                 p.edge = uint16_t(edge); std::copy(x, x + NS, p.x);
+                 if (!real) {
+                     Bag base = eng.item_stats(it, v.level), pre = base, en, mo, fa;
+                     if (v.mod >= 0 && v.mod == eng.imbued) pre.add(eng.modifier_stats(v.mod, base, v.level));
+                     else if (v.mod == eng.atlantean) { mo.add(v.gives, eng.essence(v.gives, v.level)); mo.add(INS, 1); }
+                     else if (v.mod >= 0) mo = eng.modifier_stats(v.mod, base, v.level);
+                     if (c.id >= 0) en = eng.enchant_stats(c.id, v.level);
+                     if (v.faction >= 0) fa = eng.faction_stats(v.faction, v.level);
+                     const Bag* parts[4] = {&pre, &en, &mo, &fa};
+                     for (int q = 0; q < 4; q++) for (int s = 0; s < NS; s++) p.part[q][s] = parts[q]->v[s];
+                     // No jewel can change these, so what the site will show is certain
+                     for (unsigned k = p.edge & ~(p.sockets ? picky ? touched_all : touched : 0u); k; k &= k - 1) {
+                         const int s = std::countr_zero(k);
+                         p.x[s] = std::floor((p.part[0][s] + p.part[1][s] + p.part[2][s] + p.part[3][s]) * 10);
+                         p.edge = uint16_t(p.edge & ~(1u << s));
+                     }
+                 }
+                 cands.push_back(p);
+             });
+        thin_pieces();
+        U.assign(cands.size() * stride, 0); brief.clear();
+        for (auto& c : cands) brief.push_back({c.name, c.sub ? -c.sub : c.name, uint8_t(c.sub), uint8_t(c.sockets), c.need, c.bars, c.picky, c.type == ARCANIUM || c.type == STRENGTH});
+        for (size_t i = 0; i < cands.size(); i++) vector_of(cands[i].x, cands[i].picky ? 0 : cands[i].sockets, cands[i].edge, &U[i * stride]);
+        sum_up();
+    }
+
+    /// Is p at least as good as q in every rule and the goal, even if noise costs p a tenth where they differ?
+    template <class Differs>
+    bool covers(const double* up, const double* uq, Differs differs) const {
+        for (int c = 0; c <= m; c++) if (up[c] < uq[c] - 1e-9) return false;
+        if (real) return true;
+        unsigned risk_p, risk_q; differs(risk_p, risk_q);
+        if (!risk_p && !risk_q) return true;
+        for (int c = 0; c <= m; c++) {
+            const double* a = c ? A[c - 1] : G; double lose = 0;
+            for (unsigned k = risk_p; k; k &= k - 1) lose += std::max(0.0, a[std::countr_zero(k)]);
+            for (unsigned k = risk_q; k; k &= k - 1) lose += std::max(0.0, -a[std::countr_zero(k)]);
+            if (up[c] - lose < uq[c] - 1e-9) return false;
+        }
+        return true;
+    }
+
+    void thin_jewels(std::vector<int>& list, bool by_mask) {
+        std::sort(list.begin(), list.end(), [&](int a, int b) { return root_v[a] != root_v[b] ? root_v[a] > root_v[b] : a < b; });
+        std::vector<int> keep;
+        for (int q : list) {
+            bool out = false;
+            for (int p : keep) {
+                if (by_mask && jewels[p].mask != jewels[q].mask) continue;
+                if (jewels[p].x[DRA] > jewels[q].x[DRA]) continue;
+                if (covers(&JU[size_t(p) * stride], &JU[size_t(q) * stride], [&](unsigned& a, unsigned& b) {
+                        a = 0; for (int s = 0; s < WAR; s++) a |= unsigned(jewels[p].x[s] != jewels[q].x[s]) << s;
+                        a &= relevant; b = a;
+                    })) { out = true; break; }
+            }
+            if (!out) keep.push_back(q);
+        }
+        list = keep;
+    }
+
+    /// Drops pieces that could always be swapped for a better one without breaking a rule.
+    void thin_pieces() {
+        std::vector<int> order(cands.size()); std::iota(order.begin(), order.end(), 0);
+        Table u(cands.size() * stride); std::vector<double> v(cands.size());
+        for (size_t i = 0; i < cands.size(); i++) {
+            vector_of(cands[i].x, cands[i].sockets, 0, &u[i * stride]);
+            v[i] = dot(&u[i * stride], root.ext, stride);
+        }
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return v[a] != v[b] ? v[a] > v[b] : a < b; });
+        // The pieces that stay, eight to a group: first the goal of all eight, then the first rule of all eight, and so on
+        struct Kept { std::vector<int> id; Table row; };
+        const int rows_ = m + 2;                            // goal, rules, sockets
+        std::vector<Cand> out; Kept block[BLOCKS]; std::unordered_map<int, Kept> named;
+        const bool wide = cands.size() < 12000;             // comparing everything with everything; otherwise only the same item
+        for (int q : order) {
+            const Cand& b = cands[q]; const double* uq = &u[size_t(q) * stride];
+            Kept& keep = wide ? block[b.block] : named[b.name];
+            bool gone = false; int others[3], n = 0;
+            auto beats = [&](int p) {
+                const Cand& a = cands[p];
+                if (n && a.name != b.name && std::find(others, others + n, a.name) != others + n) return false;
+                if ((a.sub && a.sub != b.sub) || (a.tmpl && !(b.tmpl && a.type == b.type))) return false;
+                if ((a.magic >= 0 && a.magic != b.magic) || (a.style >= 0 && a.style != b.style)) return false;
+                if (a.picky && (!b.picky || (a.need & ~b.need) || (a.bars != 6 && a.bars != b.bars))) return false;
+                const double* up = &u[size_t(p) * stride]; alignas(64) double fair[MAXD];
+                for (int k = 0; k < 2; k++) if (const double more = a.x[WAR + k] - b.x[WAR + k]; capped[k] && more != 0) {      // that can be worth nothing
+                    if (up != fair) { std::copy(up, up + stride, fair); up = fair; }
+                    for (int c = 0; c <= m; c++) if (!c || !rows[c - 1].raw) fair[c] += std::min(0.0, worth_of[c][k] * more) - (c ? A[c - 1] : G)[WAR + k] * more;
+                }
+                if (!covers(up, uq, [&](unsigned& x, unsigned& y) {
+                        unsigned d = 0;
+                        for (int s = 0; s < WAR; s++)
+                            if (relevant >> s & 1)
+                                for (int k = 0; k < 4; k++) d |= unsigned(a.part[k][s] != b.part[k][s]) << s;
+                        x = d & a.edge; y = d & b.edge;
+                    })) return false;
+                // Two other accessories may already be in use, so it takes three better ones to be sure
+                if (a.name == b.name || b.block != B_REST) return true;
+                others[n++] = a.name;
+                return n == 3;
+            };
+            for (size_t g = 0; g * 8 < keep.id.size() && !gone; g++) {
+                const double* at = &keep.row[g * 8 * rows_]; unsigned worse = 0;
+                for (int c = 0; c < rows_ && worse != 255; c++) worse |= below(load(at + 8 * c), all(uq[c] - 1e-9));
+                for (unsigned k = ~worse & 255; k && !gone; k &= k - 1) gone = beats(keep.id[g * 8 + std::countr_zero(k)]);
+            }
+            if (gone) continue;
+            const size_t at = keep.id.size();
+            if (at % 8 == 0) keep.row.resize(keep.row.size() + 8 * rows_, -INF);
+            for (int c = 0; c < rows_; c++) keep.row[(at / 8 * rows_ + c) * 8 + at % 8] = uq[c];
+            keep.id.push_back(q);
+            out.push_back(b);
+        }
+        cands = std::move(out);
+    }
+
+    // --------------------------------------------------------------- branching over pieces
+    using Sum = unsigned __int128;                          // stands for a set of pieces: what they add up to, mixed into 128 bits
+    std::vector<Sum> sums, picky_sums, jewel_sums;
+    /// Sets of pieces with the same total have the same jewels to choose from, so one of them is enough.
+    void sum_up() {
+        std::mt19937_64 rng(20250607); Sum mix[MAXD];
+        auto draw = [&] { Sum x = rng(); return x << 64 | rng(); };
+        for (auto& x : mix) x = draw() | 1;
+        const Sum flat[2] = {draw() | 1, draw() | 1};
+        auto mixed = [&](const double* u) {
+            Sum t = 0;
+            for (int k = 0; k < D; k++) {                   // whole numbers, unless warding or insanity is capped
+                double v = u[k] * (real ? 1e9 : k > m ? 1 : 1024 * (k ? rs[k - 1] : gs));
+                t += Sum(__int128(std::llround(v))) * mix[k];
+            }
+            return t;
+        };
+        sums.resize(cands.size()); picky_sums.assign(cands.size(), 0); jewel_sums.resize(jewels.size());
+        std::map<std::array<int, 3>, Sum> picky;
+        for (size_t i = 0; i < cands.size(); i++) {
+            const Cand& c = cands[i];
+            sums[i] = mixed(&U[i * stride]);
+            for (int k = 0; k < 2; k++) if (capped[k]) sums[i] += Sum(std::llround(c.x[WAR + k])) * flat[k];
+            if (!c.picky) continue;
+            auto [at, fresh] = picky.try_emplace({c.need, c.bars, c.sockets}, 0);
+            if (fresh) at->second = draw();
+            picky_sums[i] = at->second;
+        }
+        for (size_t j = 0; j < jewels.size(); j++) jewel_sums[j] = mixed(&JU[j * stride]);
+    }
+    struct Picked {
+        alignas(64) double base[MAXD] = {};                 // what the fixed pieces add up to
+        int fixed = 0, piece[6]; bool filled[6] = {};
+        uint32_t magics = 0, styles = 0; bool blank_magic = false, blank_style = false;
+        bool exact = false;                                 // have the caps been applied?
+    };
+    struct Node : Picked {
+        std::vector<int> fill[6];                           // the jewels of each picky piece
+        int left[BLOCKS] = {};
+        std::vector<int> act[BLOCKS];
+    };
+    /// One way to fill the sockets of a piece: the jewels in order, and what the site shows for the slot.
+    struct alignas(64) Way { double row[MAXD]; double worth; int n; std::array<int, 6> order; };
+    struct Lanes;
+    struct Worker {
+        std::unique_ptr<Simplex> lp = std::make_unique<Simplex>();
+        std::unique_ptr<Fills> F;
+        std::vector<double> jv;
+        Table kept_rows, way_worth[6], Rtop;
+        std::vector<float, Aligned<float>> V16, tops;       // V again, lane by lane: all pieces in lane 0, then all in lane 1. tops: the most of each lane in 16 pieces
+        /// The jewels a set of pieces could have, as how many of each kind of half
+        struct List {
+            int n = 0; Table slack;                         // [k * stride]: what the site's numbers could reach at most, less what they have to
+            std::vector<uint8_t, Aligned<uint8_t>> count;   // [k * 64]
+        } list;
+        Table way_loss[6]; std::vector<uint8_t, Aligned<uint8_t>> way_count[6]; std::vector<int> way_fits[6];
+        int index = 0;                                      // which worker this is, from 0
+        long ticks = 0, beats = 0, leaf_runs = 0, patience = 0, accepts = 0;                        // accepts: sets of pieces that had a chance
+        struct Mix { size_t operator()(Sum x) const { return size_t(x >> 64); } };
+        std::unordered_map<Sum, double, Mix> barren;        // sums that no jewels can bring to this goal
+        std::unique_ptr<Lanes> lanes;
+        Table V, best; std::vector<std::pair<double, int>> order; std::vector<int> id, group;          // the accessories being tried, best first
+        Table JV, Jtop; std::vector<std::pair<double, int>> kinds; std::vector<int> used, count, have; std::vector<Way> ways[6];   // the same for the jewels
+    };
+
+    std::deque<Node> queue; std::condition_variable wake; int busy = 0; std::atomic<int> waiting{0};
+
+    bool compatible(const Picked& nd, const Cand& c) const {
+        if (c.type != ARCANIUM && c.type != STRENGTH) return true;
+        if (c.tmpl) return c.type == ARCANIUM ? !nd.magics : !nd.styles;
+        if (c.type == ARCANIUM ? nd.blank_magic : nd.blank_style) return false;
+        uint32_t mag = nd.magics | (c.magic >= 0 ? 1u << c.magic : 0), sty = nd.styles | (c.style >= 0 ? 1u << c.style : 0);
+        int room = 2, used = 0;                             // 2 magics, or 2 styles, or 1 of each. Named ones count as taken
+        if (ask.magics) room -= int(ask.magics->size()); else used += std::popcount(mag);
+        if (ask.styles) room -= int(ask.styles->size()); else used += std::popcount(sty);
+        return used <= room;
+    }
+    void fix(Picked& nd, int id) const {
+        const Cand& c = cands[id];
+        nd.piece[nd.fixed] = id; nd.filled[nd.fixed] = !c.picky; nd.fixed++;
+        for (int k = 0; k < D; k++) nd.base[k] += U[size_t(id) * stride + k];
+        if (c.magic >= 0) nd.magics |= 1u << c.magic;
+        if (c.style >= 0) nd.styles |= 1u << c.style;
+        nd.blank_magic |= c.tmpl && c.type == ARCANIUM; nd.blank_style |= c.tmpl && c.type == STRENGTH;
+    }
+
+    void soon(int id) const { __builtin_prefetch(&U[size_t(id) * stride]); if (stride > 8) __builtin_prefetch(&U[size_t(id) * stride + 8]); __builtin_prefetch(&brief[size_t(id)]); }
+    struct Evaluator {                                      // values of the candidates at some prices
+        const Search& S; const double* ext; Fills& F;
+        double operator()(int id) const {
+            const Brief& c = S.brief[size_t(id)];
+            double v = dot(&S.U[size_t(id) * S.stride], ext, S.stride);
+            if (c.picky) v += F.value(c.bars, c.sockets, c.need);
+            return v;
+        }
+    };
+
+    bool node_bound(const Node& nd, Worker& wk, Bound& bd, const std::vector<int>& list, double bar, bool whole = false) {
+        int blocks[20], n = 0; bool musts[20]; int fills = 0; bool picky = false;
+        for (int b = 0; b < BLOCKS; b++) if (nd.left[b] && !nd.act[b].empty()) { musts[n] = must[b]; blocks[n++] = b; }
+        int pieces = n;
+        for (int i = 0; i < nd.fixed; i++) if (!nd.filled[i]) { musts[n] = true; blocks[n++] = i; fills++; }
+        bool noisy = false;
+        for (int q = 0; q < lesses; q++) noisy |= nd.base[m + 2 + q] > 0;
+        if (noisy) { musts[n] = false; blocks[n++] = -1; }
+        for (int b = 0; b < pieces; b++) for (int i : nd.act[blocks[b]]) picky |= cands[i].picky;
+        int one[20]; Top top; const double* now_w = nullptr; alignas(64) double keep_w[16];
+        constexpr size_t FEW = 150; std::vector<int> more[BLOCKS]; bool part = false;    // the lists start with the best pieces at the last prices
+        for (int b = 0; b < pieces; b++) part |= nd.act[blocks[b]].size() > 4 * FEW;
+        auto each = [&](int b, auto&& look) {
+            const auto& act = nd.act[b];
+            if (!part) { for (size_t k = 0; k < act.size(); k++) { if (k + 8 < act.size()) soon(act[k + 8]); look(act[k]); } return; }
+            for (size_t k = 0; k < std::min(FEW, act.size()); k++) look(act[k]);
+            for (int i : more[b]) look(i);
+        };
+        const bool quick = part;
+        auto price = [&](const double* ext, const double* w, Fills& F, double* vals) {
+            Evaluator ev{*this, ext, F};
+            std::copy(w, w + 16, keep_w); now_w = keep_w;
+            for (int b = 0; b < n; b++) {
+                vals[b] = -INF;
+                if (b < pieces && blocks[b] == B_REST) {
+                    top = Top{};
+                    each(B_REST, [&](int i) { top.offer(ev(i), brief[i].name, brief[i].sub, i); });
+                    Top::One got[3]; int k; vals[b] = top.best(nd.left[B_REST], got, k);
+                    if (quick && !part) for (int i = 0; i < k; i++) more[B_REST].push_back(got[i].id);
+                } else if (b < pieces) {
+                    each(blocks[b], [&](int i) { if (double v = ev(i); v > vals[b]) { vals[b] = v; one[b] = i; } });
+                    if (quick && !part) more[blocks[b]].push_back(one[b]);
+                } else if (blocks[b] >= 0) {
+                    const Cand& c = cands[nd.piece[blocks[b]]];
+                    vals[b] = F.value(c.bars, c.sockets, c.need);
+                } else {
+                    vals[b] = 0;
+                    for (int q = 0; q < lesses; q++) vals[b] += nd.base[m + 2 + q] * ext[m + 2 + q];
+                }
+            }
+        };
+        auto column = [&](int b, double* out) {
+            std::fill(out, out + MAXD, 0.0);
+            auto tenth = [&](int s, double times) {
+                out[0] -= times * G[s];
+                for (int c = 0; c < m; c++) out[1 + c] -= times * A[c][s];
+            };
+            auto fill = [&](const Cand& c) {
+                std::vector<int> js; wk.F->pick(c.bars, c.sockets, c.need, js);
+                for (int j : js) for (int k = 0; k < D; k++) out[k] += JU[size_t(j) * stride + k];
+            };
+            auto add = [&](int id) {
+                const Cand& c = cands[id];
+                for (int k = 0; k < D; k++) out[k] += U[size_t(id) * stride + k];
+                if (c.picky) fill(c);
+                for (int s = 0; s < WAR; s++) if ((c.edge & less) >> s & 1 && now_w[s] < 0) tenth(s, 1);
+            };
+            if (b < pieces && blocks[b] == B_REST) {
+                Top::One got[3]; int k; top.best(nd.left[B_REST], got, k);
+                for (int i = 0; i < k; i++) add(got[i].id);
+            } else if (b < pieces) add(one[b]);
+            else if (blocks[b] >= 0) fill(cands[nd.piece[blocks[b]]]);
+            else for (int q = 0; q < lesses; q++) if (int s = less_stat[q]; now_w[s] < 0) tenth(s, nd.base[m + 2 + q]);
+        };
+        double lack[MAXM];
+        for (int c = 0; c < m; c++) lack[c] = rhs[c] - nd.base[1 + c];
+        return find_prices(nd.base[0], lack, nd.base[m + 1], n, musts, list, picky || fills, price, column, bd, *wk.lp, wk.jv.data(), *wk.F, bar, whole, &part);
+    }
+
+    void process(Node& nd, Worker& wk) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        if ((++wk.ticks & 7) == 0 && out_of_time()) return;
+        stats.nodes.fetch_add(1, std::memory_order_relaxed);
+        for (int b = 0; b < BLOCKS; b++) if (nd.left[b] && nd.act[b].empty()) { if (must[b]) return; nd.left[b] = 0; }
+        Bound bd;
+        if (!node_bound(nd, wk, bd, jcore, bar_now())) return;
+        alignas(64) double w[16]; weights(bd.ext, w);
+        auto room = [&] { return room_of(bd); };
+        bool open = false;
+        for (int b = 0; b < BLOCKS; b++) open |= nd.left[b] > 0;
+        if (!open) { leaf(nd, wk); return; }
+        if (ask.atlantean()) {
+            for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], bd.ext, stride);
+            wk.F->reset(jall, wk.jv.data());
+        }
+
+        Evaluator ev{*this, bd.ext, *wk.F};
+        using Kid = std::pair<double, int>;                 // what it costs, which piece (-1: leave the slot empty)
+        std::vector<Kid> kids[BLOCKS]; int pick = -1; double now = room();
+        for (int b = 0; b < BLOCKS; b++) {
+            if (!nd.left[b]) continue;
+            auto& list = kids[b];
+            if (b == B_REST) {
+                Top top; std::vector<double> v(nd.act[b].size());
+                for (size_t k = 0; k < v.size(); k++) { int i = nd.act[b][k]; if (k + 8 < v.size()) soon(nd.act[b][k + 8]); v[k] = ev(i); top.offer(v[k], brief[i].name, brief[i].sub, i); }
+                int n; const double all = top.best(nd.left[b], nullptr, n);
+                double others[3]; for (int sub = 0; sub < 3; sub++) others[sub] = top.best(nd.left[b] - 1, nullptr, n, -1, sub);
+                for (size_t k = 0; k < v.size(); k++) {
+                    const Brief& c = brief[nd.act[b][k]];
+                    const double cost = all - v[k] - (top.has(c.name) ? top.best(nd.left[b] - 1, nullptr, n, c.name, c.sub) : others[c.sub]);
+                    if (cost <= now) list.emplace_back(cost, nd.act[b][k]);
+                }
+                if (all <= now) list.emplace_back(all, -1);
+            } else {
+                double top = must[b] ? -INF : 0; std::vector<double> v(nd.act[b].size());
+                for (size_t k = 0; k < v.size(); k++) top = std::max(top, v[k] = ev(nd.act[b][k]));
+                for (size_t k = 0; k < v.size(); k++) if (top - v[k] <= now) list.emplace_back(top - v[k], nd.act[b][k]);
+                if (!must[b] && top <= now) list.emplace_back(top, -1);
+            }
+            if (list.empty()) return;
+            if (pick < 0 || pick == B_REST || (b != B_REST && list.size() < kids[pick].size())) pick = b;
+        }
+        for (int b = 0; b < BLOCKS; b++) std::sort(kids[b].begin(), kids[b].end());
+        if (pick == B_REST) return accessories(nd, wk, bd, kids[B_REST]);
+        if (kids[pick].size() > 3) sift(nd, wk, bd, kids, pick);
+        std::vector<Node> later;
+        for (size_t k = 0; k < kids[pick].size(); k++) {
+            auto [cost, id] = kids[pick][k];
+            if (cost > room() || stop.load(std::memory_order_relaxed)) break;
+            Node ch;
+            ch.fixed = nd.fixed; std::copy(nd.piece, nd.piece + 6, ch.piece); std::copy(nd.filled, nd.filled + 6, ch.filled);
+            std::copy(nd.base, nd.base + MAXD, ch.base);
+            ch.magics = nd.magics; ch.styles = nd.styles; ch.blank_magic = nd.blank_magic; ch.blank_style = nd.blank_style;
+            std::copy(nd.left, nd.left + BLOCKS, ch.left);
+            if (id < 0) ch.left[pick] = 0; else { ch.left[pick]--; fix(ch, id); }
+            const bool strict = id >= 0 && (cands[id].type == ARCANIUM || cands[id].type == STRENGTH);       // otherwise what fitted before still fits
+            for (int b = 0; b < BLOCKS; b++) {
+                if (!ch.left[b]) continue;
+                const auto& list = kids[b]; const double spare = room() - cost;          // the costs add up, and the lists are sorted by them
+                if (b != pick && !strict) { for (auto& kid : list) { if (kid.first > spare) break; if (kid.second >= 0) ch.act[b].push_back(kid.second); } continue; }
+                // Accessories can come in any order, so only add ones further down the list
+                for (size_t q = b == pick ? k + 1 : 0; q < list.size() && list[q].first <= spare; q++) {
+                    int i = list[q].second;
+                    if (i < 0 || (brief[i].typed && !compatible(ch, cands[i]))) continue;
+                    if (b == pick && (brief[i].name == brief[id].name || (brief[i].sub && brief[i].sub == brief[id].sub))) continue;
+                    ch.act[b].push_back(i);
+                }
+            }
+            if (waiting.load(std::memory_order_relaxed) > 0 || wk.index >= threads - helpers.load(std::memory_order_relaxed)) {
+                { std::lock_guard g(lock); queue.push_back(std::move(ch)); }
+                wake.notify_all();                          // notify_one could wake a worker that is on a break
+            } else process(ch, wk);
+        }
+    }
+
+    /// Picks the jewels of a picky piece: every set that gives it what it needs and isn't too costly.
+    void fill_jewels(Node& nd, Worker& wk, double room) {
+        int at = 0;
+        while (nd.filled[at]) at++;
+        const Cand& c = cands[nd.piece[at]];
+        std::vector<std::pair<double, int>> list;
+        for (int j : jall) if (c.bars == 6 || !(jewels[j].mask >> c.bars & 1)) list.emplace_back(wk.jv[j], j);
+        std::sort(list.begin(), list.end(), std::greater<>());
+        double top = wk.F->value(c.bars, c.sockets, c.need);
+        std::vector<std::pair<double, std::vector<int>>> sets; std::vector<int> have;
+        auto T = std::make_unique<std::array<std::array<double, 64>, 7>>();
+        for (auto& t = wk.F->table(c.bars); int s : {0, 1, 2, 3, 4, 5, 6}) if (s <= c.sockets) std::copy(t[s], t[s] + 64, (*T)[s].begin());
+        auto go = [&](auto&& self, size_t from, int need_, double v) -> void {
+            if (!need_ && top - v <= room) sets.emplace_back(top - v, have);
+            int left = c.sockets - int(have.size());
+            if (!left) return;
+            for (size_t k = from; k < list.size(); k++) {
+                auto [gain, j] = list[k];
+                int rest = need_ & ~jewels[j].mask;
+                if (!need_ && (gain > 0 ? gain * left : gain) < top - room - v) break;   // the rest are no better
+                if (top - (v + gain + (*T)[left - 1][rest]) > room) continue;
+                have.push_back(j); self(self, k, rest, v + gain); have.pop_back();
+            }
+        };
+        go(go, 0, c.need, 0);
+        std::sort(sets.begin(), sets.end());
+        for (auto& [cost, js] : sets) {
+            Node ch = nd;
+            ch.filled[at] = true; ch.fill[at] = js;
+            for (int j : js) for (int k = 0; k < D; k++) ch.base[k] += JU[size_t(j) * stride + k];
+            if (!passes_all(ch, wk)) continue;
+            leaf(ch, wk);
+            if (stop.load(std::memory_order_relaxed)) return;
+        }
+    }
+
+    // --------------------------------------------------------------- the last slots, without a linear program
+    // Any prices give a true ceiling, so a build has to pass at all of the prices kept here. One lane of a
+    // vector per set of prices: adding a piece and comparing takes a few instructions for all of them.
+    static constexpr int P = 16;
+    struct Lanes {
+        alignas(64) double ext[P][MAXD] = {};
+        alignas(64) double row[MAXM + 1][P] = {};           // the same, by row
+        double fixed[P] = {};                               // what the rules cost at these prices
+        Table V; std::vector<unsigned> at;                  // each candidate at each price, if `at` says it is up to date
+        alignas(64) unsigned version[P] = {};
+        std::unique_ptr<Fills> F[P];
+        u64 changed = 0;                                    // lanes that got new prices
+        long stamp[P] = {}, now = 0;                        // when a lane last ruled something out
+        int oldest() const { return int(std::min_element(stamp + 1, stamp + P) - stamp); }
+    };
+    void set_lane(Worker& wk, int p, const double* ext) const {
+        Lanes& L = *wk.lanes; L.changed |= u64(1) << p;
+        std::copy(ext, ext + MAXD, L.ext[p]);
+        L.fixed[p] = 0;
+        for (int c = 0; c <= m; c++) L.row[c][p] = ext[c];
+        for (int c = 0; c < m; c++) L.fixed[p] -= ext[1 + c] * rhs[c];
+        if (ask.atlantean()) {
+            if (!L.F[p]) L.F[p] = std::make_unique<Fills>(*this);
+            for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], ext, stride);
+            L.F[p]->reset(jall, wk.jv.data());
+        }
+        L.version[p]++;
+    }
+    double lane_value(Lanes& L, size_t i, int p) const {
+        double& v = L.V[i * P + p];
+        if (unsigned& at = L.at[i * P + p]; at != L.version[p]) {
+            const Brief& c = brief[i]; at = L.version[p];
+            v = dot(&U[i * stride], L.ext[p], stride) + (c.picky ? L.F[p]->value(c.bars, c.sockets, c.need) : 0);
+        }
+        return v;
+    }
+    /// The same in all lanes. Reading a row costs little more than reading one number of it.
+    const double* lane_row(Lanes& L, size_t i) const {
+        if (std::memcmp(&L.at[i * P], L.version, sizeof L.version) != 0) for (int p = 0; p < P; p++) lane_value(L, i, p);
+        return &L.V[i * P];
+    }
+    static void add_row(double* a, const double* b) { for (int p = 0; p < P; p += 8) store(a + p, load(a + p) + load(b + p)); }
+    /// Drops the choices for slot b that already fail at the prices in the lanes, whatever goes in the other slots.
+    void sift(const Node& nd, Worker& wk, const Bound& bd, std::vector<std::pair<double, int>>* kids, int b) const {
+        Lanes& L = *wk.lanes;
+        const int lane = L.oldest(); L.stamp[lane] = ++L.now; set_lane(wk, lane, bd.ext);
+        alignas(64) double rest[P], none[P] = {};
+        for (int p = 0; p < P; p++) {
+            rest[p] = dot(nd.base, L.ext[p], stride) + L.fixed[p];
+            for (int i = 0; i < nd.fixed; i++) if (!nd.filled[i]) { const Cand& c = cands[nd.piece[i]]; rest[p] += L.F[p]->value(c.bars, c.sockets, c.need); }
+        }
+        for (int o = 0; o < BLOCKS; o++) {
+            if (o == b || !nd.left[o]) continue;
+            Top top[P]; alignas(64) double most[P]; std::fill(most, most + P, must[o] ? -INF : 0.0);
+            for (auto [cost, i] : kids[o]) {
+                if (i < 0) continue;
+                const double* x = lane_row(L, size_t(i));
+                if (o == B_REST) for (int p = 0; p < P; p++) top[p].offer(x[p], brief[i].name, brief[i].sub, i);
+                else for (int p = 0; p < P; p += 8) store(most + p, larger(load(most + p), load(x + p)));
+            }
+            for (int p = 0; p < P; p++) { int n; rest[p] += o == B_REST ? top[p].best(nd.left[o], nullptr, n) : most[p]; }
+        }
+        std::erase_if(kids[b], [&](const std::pair<double, int>& kid) {
+            return !passes(L, rest, kid.second < 0 ? none : lane_row(L, size_t(kid.second)), none, bar_now());
+        });
+    }
+    static bool passes(Lanes& L, const double* a, const double* b, const double* c, double bar) {
+        for (int p = 0; p < P; p += 8)
+            if (unsigned bad = below(load(a + p) + load(b + p) + load(c + p), all(bar))) { L.stamp[p + std::countr_zero(bad)] = L.now; return false; }
+        return true;
+    }
+    /// The same test once round_needs has had its say. Only for complete sets of pieces.
+    bool passes_rounded(Lanes& L, const Node& nd, const double* a) const {
+        const double bar = bar_now();
+        V8 low[P / 8]; for (auto& x : low) x = all(bar);
+        for (int c = 0; c <= m; c++) {
+            const double extra_ = waste_of(c, nd.base[c], bar);
+            if (extra_ == 0) continue;
+            const V8 waste = all(extra_);
+            for (int p = 0; p < P; p += 8) low[p / 8] = madd(waste, load(&L.row[c][p]), low[p / 8]);
+        }
+        for (int p = 0; p < P; p += 8)
+            if (unsigned bad = below(load(a + p), low[p / 8])) { L.stamp[p + std::countr_zero(bad)] = L.now; return false; }
+        return true;
+    }
+    double room_of(const Bound& bd) const { return bd.L - bar_now() + 1e-7; }           // how much worse than the ceiling is still of interest
+    double bar_of(double goal_) const { return (goal_ - extra) / gs - slip; }
+    double bar_now() const { return bar.load(std::memory_order_relaxed); }              // anything with a lower ceiling than this can go
+
+    void accessories(Node& nd, Worker& wk, const Bound& bd, const std::vector<std::pair<double, int>>& kids) {
+        Lanes& L = *wk.lanes;
+        set_lane(wk, 0, bd.ext);
+        int n = 0; const int slots = nd.left[B_REST];
+        wk.id.clear();
+        wk.order.clear();
+        for (auto [cost, i] : kids) if (i >= 0) wk.order.emplace_back(-lane_value(L, size_t(i), 0), i);
+        std::sort(wk.order.begin(), wk.order.end());        // best first
+        for (auto [v, i] : wk.order) wk.id.push_back(i);
+        n = int(wk.id.size());
+        const size_t length = size_t(n / 16 + 1) * 16;      // of a lane in V16
+        wk.V.resize(size_t(n + 1) * P); wk.V16.resize(length * P); wk.tops.resize(length); wk.best.resize(size_t(slots) * (n + 1) * P); wk.group.resize(n);
+        for (int k = 0; k < n; k++) wk.group[k] = brief[wk.id[k]].group;
+        alignas(64) double acc[4][P];
+        int chosen[3]; int depth = 0; const int before = nd.fixed;
+        alignas(64) double start[MAXD]; std::copy(nd.base, nd.base + MAXD, start);
+        auto rest = [&](int count, int from) { return &wk.best[(size_t(count) * (n + 1) + from) * P]; };
+        auto first_part = [&](int p) {                      // what the fixed pieces are worth in lane p
+            double a = dot(start, L.ext[p], stride) + L.fixed[p];
+            for (int i = 0; i < before; i++) if (!nd.filled[i]) { const Brief& c = brief[nd.piece[i]]; a += L.F[p]->value(c.bars, c.sockets, c.need); }
+            acc[0][p] = a;
+            for (int d = 0; d < depth; d++) acc[d + 1][p] = acc[d][p] + lane_value(L, size_t(chosen[d]), p);
+        };
+        auto column = [&](int p) {                          // everything that depends on lane p
+            first_part(p);
+            double one = 0, two = 0; int who = 0;           // the best one or two of what is left
+            for (int k = n - 1; k >= 0; k--) {
+                const double v = wk.V[size_t(k) * P + p] = lane_value(L, size_t(wk.id[k]), p);
+                float f = float(v); if (double(f) < v) f = std::nextafter(f, HUGE_VALF);                     // never too low
+                wk.V16[size_t(p) * length + k] = f;
+                float& top = wk.tops[size_t(k / 16) * 16 + p]; top = k == n - 1 || k % 16 == 15 ? f : std::max(top, f);
+                if (wk.group[k] == who) one = std::max(one, v);
+                else if (v > one) { two = one; one = v; who = wk.group[k]; }
+                else if (v > two) two = v;
+                if (slots > 1) rest(1, k)[p] = one;
+                if (slots > 2) rest(2, k)[p] = one + two;
+            }
+        };
+        {                                                   // all lanes at once
+            for (int p = 0; p < P; p++) first_part(p);
+            V8 one[2] = {}, two[2] = {}, who[2] = {}; alignas(64) float lot[16][16];
+            for (int c = 1; c < slots; c++) std::fill(rest(c, n), rest(c, n) + P, 0.0);
+            for (int k = n; k < int(length); k++) std::fill(lot[k % 16], lot[k % 16] + 16, -HUGE_VALF);
+            auto put = [&](int k) {                         // 16 pieces, from k on
+                turned(lot[0], &wk.V16[size_t(k)], length);
+                float* top = &wk.tops[size_t(k)]; std::copy(lot[0], lot[0] + 16, top);
+                for (int i = 1; i < 16; i++) for (int p = 0; p < 16; p++) top[p] = std::max(top[p], lot[i][p]);
+            };
+            if (n % 16 == 0) put(n);
+            for (int k = n - 1; k >= 0; k--) {
+                if (k >= 8) { const size_t soon = size_t(wk.id[k - 8]) * P; __builtin_prefetch(&L.V[soon]); __builtin_prefetch(&L.V[soon + 8]); __builtin_prefetch(&L.at[soon]); }
+                const double* v = lane_row(L, size_t(wk.id[k])); const V8 mine = all(wk.group[k]);
+                for (int h = 0; h < 2; h++) {
+                    const V8 x = load(v + 8 * h), top = larger(one[h], x);
+                    store(&wk.V[size_t(k) * P + 8 * h], x);
+                    two[h] = who[h] == mine ? two[h] : x > one[h] ? one[h] : larger(two[h], x);
+                    who[h] = x > one[h] ? mine : who[h];
+                    one[h] = top;
+                    if (slots > 1) store(rest(1, k) + 8 * h, top);
+                    if (slots > 2) store(rest(2, k) + 8 * h, top + two[h]);
+                }
+                floats_above(v, lot[k % 16]);               // never too low
+                if (k % 16 == 0) put(k);
+            }
+        }
+        alignas(64) static constexpr double zero[P] = {};
+        int order[P]; std::iota(order, order + P, 0);       // the lanes, with those that ruled something out most recently in front
+        // The first piece from `from` on that passes in every lane next to pieces worth `a`, or n. Nearly all the time goes here, so 16 at once
+        auto find = [&](const double* a, int from) -> int {
+            if ((++wk.beats & 0xfff) == 0 && out_of_time()) return n;
+            alignas(64) double lack[P]; alignas(64) float least[P]; const V8 bar = all(bar_now() - 1e-9);
+            for (int p = 0; p < P; p += 8) store(lack + p, bar - load(a + p));
+            floats_below(lack, least);
+            const float *V16 = wk.V16.data(), *tops = wk.tops.data();
+            unsigned in = 0xffffu << from % 16 & 0xffffu;
+            for (int g = from / 16 * 16;; g += 16, in = 0xffffu) {
+                for (; g < int(length); g += 16, in = 0xffffu)
+                    if (const unsigned low = below16(tops + g, least); !low) break;
+                    else if (low & 1) return n;             // sorted by lane 0: the rest are no better
+                if (g >= int(length)) return n;
+                for (int q = 0; q < P; q++) {
+                    const int p = order[q];
+                    if (in &= ~below16(V16 + size_t(p) * length + g, least[p]); in) continue;
+                    for (int i = q; i > 0; i--) order[i] = order[i - 1];
+                    order[0] = p; break;
+                }
+                for (; in; in &= in - 1)
+                    if (const int k = g + std::countr_zero(in); k < n && passes(L, a, &wk.V[size_t(k) * P], zero, bar_now())) return k;
+            }
+        };
+        auto go = [&](auto&& self, int left, int from) -> void {
+            if (passes(L, acc[depth], zero, zero, bar_now()) && passes_rounded(L, nd, acc[depth])) {
+                L.changed = 0; wk.leaf_runs++;
+                leaf(nd, wk);
+                for (u64 k = L.changed; k; k &= k - 1) column(std::countr_zero(k));
+                if (stop.load(std::memory_order_relaxed)) return;
+            }
+            if (!left) return;
+            auto use = [&](int k) {
+                const double* v = &wk.V[size_t(k) * P]; const int id = wk.id[k]; const Cand& c = cands[id];
+                bool clash = brief[id].typed && !compatible(nd, c);
+                for (int d = 0; d < depth; d++) clash |= brief[chosen[d]].group == wk.group[k];
+                if (clash) return;
+                alignas(64) double keep[MAXD]; std::copy(nd.base, nd.base + MAXD, keep);
+                uint32_t mag = nd.magics, sty = nd.styles; bool bm = nd.blank_magic, bs = nd.blank_style;
+                fix(nd, id); nd.left[B_REST]--;
+                for (int p = 0; p < P; p++) acc[depth + 1][p] = acc[depth][p] + v[p];
+                chosen[depth++] = id;
+                self(self, left - 1, k + 1);
+                depth--; nd.fixed--; nd.left[B_REST]++;
+                nd.magics = mag; nd.styles = sty; nd.blank_magic = bm; nd.blank_style = bs;
+                std::copy(keep, keep + MAXD, nd.base);
+            };
+            if (left == 1) {
+                for (int k = from; (k = find(acc[depth], k)) < n; k++) { use(k); if (stop.load(std::memory_order_relaxed)) return; }
+                return;
+            }
+            for (int k = from; k < n; k++) {
+                const double *v = &wk.V[size_t(k) * P], *after = rest(left - 1, k + 1);
+                double bar = bar_now();
+                if (acc[depth][0] + v[0] + after[0] < bar) return;                       // sorted by lane 0
+                if (!passes(L, acc[depth], v, after, bar)) { if ((++wk.beats & 0xffff) == 0 && out_of_time()) return; continue; }
+                if (left == 2) {                            // most of the time nothing goes with these two: then there is no need to set them up
+                    alignas(64) double both[P]; std::copy(acc[depth], acc[depth] + P, both); add_row(both, v);
+                    if (!passes(L, both, zero, zero, bar) && find(both, k + 1) == n) continue;
+                }
+                use(k);
+                if (stop.load(std::memory_order_relaxed)) return;
+            }
+        };
+        go(go, slots, 0);
+    }
+
+    bool passes_all(const Node& nd, Worker& wk) const {     // for a complete set of pieces
+        Lanes& L = *wk.lanes; alignas(64) double a[P], none[P] = {};
+        for (int p = 0; p < P; p++) {
+            a[p] = dot(nd.base, L.ext[p], stride) + L.fixed[p];
+            for (int i = 0; i < nd.fixed; i++) if (!nd.filled[i]) { const Cand& c = cands[nd.piece[i]]; a[p] += L.F[p]->value(c.bars, c.sockets, c.need); }
+        }
+        return passes(L, a, none, none, bar_now()) && passes_rounded(L, nd, a);
+    }
+    /// Jewels can't make up for just any lack: the next total they can make is usually more, and the difference is lost. How much is that?
+    double waste_of(int c, double have, double bar) const {
+        const Sums& by = sums_of[c]; const double lack = (c ? rhs[c - 1] : bar + slip) - have;
+        if (by.per == 0 || lack <= 0) return 0;
+        const double least = std::ceil(lack * by.per - 1e-7);
+        const double made = least < double(by.next.size()) ? by.next[size_t(least)] : least;
+        return std::max(0.0, made / by.per - lack - 1e-9);                               // the last bit is for float noise
+    }
+    void round_needs(double* base, double bar) const { for (int c = 0; c <= m; c++) base[c] -= waste_of(c, base[c], bar); }
+
+    int picky_sockets(const Node& nd) const { int n = 0; for (int i = 0; i < nd.fixed; i++) if (!nd.filled[i]) n += cands[nd.piece[i]].sockets; return n; }
+
+    /// All the pieces are fixed. Leaves the prices it found in a lane.
+    void leaf(Node& nd, Worker& wk) {
+        if ((++wk.ticks & 63) == 0 && out_of_time()) return;
+        Sum total = 0; bool filled = true;
+        for (int i = 0; i < nd.fixed; i++) {
+            total += sums[nd.piece[i]]; filled &= nd.filled[i];
+            if (!nd.filled[i]) total += picky_sums[nd.piece[i]]; else for (int j : nd.fill[i]) total += jewel_sums[j];
+        }
+        if (auto at = wk.barren.find(total); at != wk.barren.end() && at->second <= need.load(std::memory_order_relaxed)) return;
+        stats.leaves.fetch_add(1, std::memory_order_relaxed);
+        int keep[BLOCKS]; std::copy(nd.left, nd.left + BLOCKS, keep); std::fill(nd.left, nd.left + BLOCKS, 0);
+        alignas(64) double before_caps[MAXD]; std::copy(nd.base, nd.base + MAXD, before_caps);
+        const bool first = !nd.exact && (capped[0] || capped[1]);
+        if (first) {
+            double x[NS] = {};
+            for (int i = 0; i < nd.fixed; i++) for (int s = WAR; s < NS; s++) x[s] += cands[nd.piece[i]].x[s];
+            apply_caps(x, nd.base); nd.exact = true;
+        }
+        alignas(64) double exact[MAXD]; std::copy(nd.base, nd.base + MAXD, exact);
+        const double goal_now = need, bar = bar_of(goal_now);                            // one bar throughout, or the rounding is off
+        round_needs(nd.base, bar);
+        Bound bd;
+        const bool open = node_bound(nd, wk, bd, jcore, bar, true);
+        const int lane = wk.lanes->oldest();
+        wk.lanes->stamp[lane] = ++wk.lanes->now;
+        set_lane(wk, lane, bd.ext);
+        if (open) {
+            const long before = wk.accepts;
+            if (!filled && real) {
+                for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], bd.ext, stride);
+                wk.F->reset(jall, wk.jv.data());
+                fill_jewels(nd, wk, room_of(bd));
+            } else {
+                nd.base[m + 1] += picky_sockets(nd);        // count as if any jewel could go anywhere, which only helps
+                if (!maxima || count_halves(nd, nd.base, wk, lane, true, bar, true)) {   // not even without the maximums?
+                    const bool hope = real || count_halves(nd, nd.base, wk, lane, true, bar);
+                    bool listed = false;
+                    if (hope && listable) {
+                        bool seen = false; wk.list.n = 0; wk.list.slack.clear(); wk.list.count.clear();
+                        listed = count_once(nd, nd.base, wk, lane, true, bar, false, MOST_STEPS[1], seen, exact);
+                    }
+                    std::copy(exact, exact + MAXD, nd.base);
+                    if (real) count_halves(nd, nd.base, wk, lane, false, 0);
+                    else if (hope) { wk.accepts++; wk.patience = patience; fill_slots(nd, wk, bd, lane, listed); }
+                }
+            }
+            if (wk.accepts == before && !stop.load(std::memory_order_relaxed)) wk.barren[total] = goal_now;
+        }
+        std::copy(keep, keep + BLOCKS, nd.left); std::copy(before_caps, before_caps + MAXD, nd.base);
+        if (first) nd.exact = false;
+    }
+
+    // --------------------------------------------------------------- how many of each jewel
+    // A fused jewel is two halves, each half worth the same whatever it is fused with, except that the site rounds
+    // the jewel down. So count halves first, as if nothing was rounded, and only then pair them up.
+    struct Halves {
+        int n = 0; Table H;                                 // each kind of half: at least its share of any jewel it is in
+        Table loss;                                         // [a * n + b]: what rounding takes off the two halves
+        std::vector<int> jewel;                             // [a * n + b]: the jewel, or -1 if there is none, or -2: empty socket
+    } core, loose;                                          // loose: as if there were no maximums, so only the best tiers matter
+    unsigned maxima = 0;                                    // rows that jewels can only make worse
+    std::vector<std::array<int, 2>> stand_in;               // for each jewel in play: two halves of `core` that make one at least as good
+    int empty_half = -1; bool listable = false;             // an empty socket is two of these, if that can be of use. Does every jewel have a stand-in?
+    static constexpr int MOST_LISTED = 4096;
+    static constexpr long MOST_WAYS = 1000000;              // to fill one slot. More than this doesn't fit in memory, so then there is no proof
+    std::atomic<bool> gave_up{false};
+    static constexpr long MOST_STEPS[2] = {50000, 1000000}; // for one set of pieces: before it gets better prices, and before it uses linear programs instead
+    /// Drops jewels that another one matches in every rule, noise aside.
+    void thin_plainly(std::vector<int>& list, unsigned skip) const {
+        std::vector<int> keep;
+        for (int q : list) {
+            const double* uq = &JU[size_t(q) * stride]; bool out = false;
+            for (int p : keep) {
+                const double* up = &JU[size_t(p) * stride]; bool all = true;
+                for (int c = 0; c <= m && all; c++) all = skip >> c & 1 || up[c] >= uq[c] - 1e-12;
+                if (all) { out = true; break; }
+            }
+            if (!out) keep.push_back(q);
+        }
+        list = keep;
+    }
+    /// Drops halves that another half could replace in every jewel, noise aside. What is left: all jewels made of the others.
+    std::vector<int> outclass_halves(const std::vector<int>& list, unsigned skip) const {
+        using Kind = std::array<int, 2>;
+        std::vector<Kind> kinds; std::vector<int> out;
+        auto note = [&](Kind k) { if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) kinds.push_back(k); };
+        for (int j : list) {
+            const Socketed& d = jewels[j].def;
+            if (d.fused < 0) out.push_back(j); else { note({d.gem, d.tier}); note({d.fused, d.fused_tier}); }
+        }
+        const int n = int(kinds.size());
+        std::vector<int> pair(size_t(n) * n, -1);
+        for (int a = 0; a < n; a++) for (int b = 0; b < n; b++)
+            for (auto& key : {std::array{kinds[a][0], kinds[a][1], kinds[b][0], kinds[b][1]}, std::array{kinds[b][0], kinds[b][1], kinds[a][0], kinds[a][1]}})
+                if (auto at = by_def.find(key); at != by_def.end()) pair[size_t(a) * n + b] = at->second;
+        auto worth = [&](int j, int c) { return j < 0 ? 0.0 : JU[size_t(j) * stride + c]; };
+        auto beats = [&](int p, int q) { for (int c = 0; c <= m; c++) if (!(skip >> c & 1) && worth(p, c) < worth(q, c) - 1e-12) return false; return true; };
+        std::vector<bool> gone(n, false);
+        for (int b = 0; b < n; b++) for (int a = 0; a < n && !gone[b]; a++) {
+            if (a == b || gone[a]) continue;
+            bool all = pair[size_t(a) * n + a] >= 0 && beats(pair[size_t(a) * n + a], pair[size_t(a) * n + b]) && beats(pair[size_t(a) * n + a], pair[size_t(b) * n + b]);
+            for (int x = 0; x < n && all; x++) if (x != a && x != b && !gone[x] && pair[size_t(b) * n + x] >= 0) all = pair[size_t(a) * n + x] >= 0 && beats(pair[size_t(a) * n + x], pair[size_t(b) * n + x]);
+            if (all) gone[b] = true;
+        }
+        for (int a = 0; a < n; a++) for (int b = a; b < n; b++) if (!gone[a] && !gone[b] && pair[size_t(a) * n + b] >= 0) out.push_back(pair[size_t(a) * n + b]);
+        std::sort(out.begin(), out.end()); out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+    void make_halves(Halves& h, const std::vector<int>& list, bool empty) const {
+        std::map<std::array<int, 3>, int> id;
+        auto kind = [&](int gem, int tier, bool alone) { return id.emplace(std::array{gem, tier, int(alone)}, int(id.size())).first->second; };
+        std::vector<std::array<int, 3>> pairs;
+        for (int j : list) {
+            const Socketed& d = jewels[j].def;
+            if (d.fused < 0) { int a = kind(d.gem, d.tier, true); pairs.push_back({a, a, j}); }
+            else pairs.push_back({kind(d.gem, d.tier, false), kind(d.fused, d.fused_tier, false), j});
+        }
+        if (empty) { int a = kind(-1, 0, true); pairs.push_back({a, a, -2}); }
+        h.n = int(id.size());
+        h.jewel.assign(size_t(h.n) * h.n, -1);
+        for (auto [a, b, j] : pairs) h.jewel[size_t(a) * h.n + b] = h.jewel[size_t(b) * h.n + a] = j;
+        h.H.assign(size_t(h.n) * stride, 0);
+        for (int c = 0; c <= m; c++) {
+            auto at = [&](int a) -> double& { return h.H[size_t(a) * stride + c]; };
+            auto worth = [&](int j) { return j < 0 ? 0.0 : JU[size_t(j) * stride + c]; };
+            for (int a = 0; a < h.n; a++) at(a) = -INF;
+            for (auto [a, b, j] : pairs) if (a == b) at(a) = worth(j) / 2;
+            for (auto [a, b, j] : pairs) if (a != b) {      // kinds without a jewel of their own
+                if (at(a) == -INF && at(b) == -INF) at(a) = at(b) = worth(j) / 2;
+                else if (at(a) == -INF) at(a) = worth(j) - at(b);
+                else if (at(b) == -INF) at(b) = worth(j) - at(a);
+            }
+            for (auto [a, b, j] : pairs) if (double over = worth(j) - at(a) - at(b); over > 0) { if (a == b) at(a) += over / 2; else at(a) += over / 2, at(b) += over / 2; }
+        }
+    }
+
+    void lose_halves(Halves& h) const {
+        h.loss.assign(size_t(h.n) * h.n * stride, 0);
+        for (int a = 0; a < h.n; a++) for (int b = 0; b < h.n; b++) for (int c = 0; c <= m; c++) {
+            int j = h.jewel[size_t(a) * h.n + b];
+            h.loss[(size_t(a) * h.n + b) * stride + c] = h.H[size_t(a) * stride + c] + h.H[size_t(b) * stride + c] - (j < 0 ? 0 : JU[size_t(j) * stride + c]);
+        }
+    }
+
+    /// Goes through every way to fill the sockets. any: just says if there could be one, noise aside, that reaches floor_.
+    /// free_: leaves the maximums out of it. base: what the pieces add up to.
+    bool count_halves(Node& nd, const double* base, Worker& wk, int lane, bool any, double floor_, bool free_ = false) {
+        bool seen = false;
+        auto count = [&](double from) {
+            if (count_once(nd, base, wk, lane, any, from, free_, MOST_STEPS[0], seen) || seen) return true;
+            spread_lanes(nd, base, wk, lane);
+            if (count_once(nd, base, wk, lane, any, from, free_, MOST_STEPS[1], seen) || seen) return true;
+            stats.unsure.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        };
+        if (any) return !count(floor_) || seen;             // not sure counts as a yes
+        // Look for the best close to the ceiling first: with something good in hand the rest goes quickly
+        for (double top = ceiling_at(base, wk.lanes->ext[lane]), gap = 0.02;; gap *= 4) {
+            const double from = top - gap; const bool last = from <= bar_now();
+            if (!count(from)) break;
+            if (last || bar_now() > from) return true;
+        }
+        std::fill(wk.count.begin(), wk.count.end(), 0);
+        branch_jewels(nd, wk, jcore, wk.count);
+        return true;
+    }
+    double ceiling_at(const double* base, const double* ext) const { double v = dot(base, ext, stride); for (int c = 0; c < m; c++) v -= ext[1 + c] * rhs[c]; return v; }
+    /// The lanes don't rule enough out for these pieces: fills half of them with prices for almost the same problem.
+    void spread_lanes(Node& nd, const double* base, Worker& wk, int lane) {
+        alignas(64) double keep[MAXD]; std::copy(nd.base, nd.base + MAXD, keep);
+        bool filled[6]; std::copy(nd.filled, nd.filled + 6, filled); std::fill(nd.filled, nd.filled + 6, true);       // base has their sockets already
+        std::mt19937 rng(7); Lanes& L = *wk.lanes;
+        const double good = ceiling_at(base, L.ext[lane]) + 0.5;  // half a jewel worse is still of use
+        for (int k = 0; k < P; k++) {
+            for (int c = 0; c < MAXD; c++) nd.base[c] = base[c] + (c && c <= m ? 1.0 * (double(rng()) / 4294967296.0 - 0.5) : 0);
+            Bound bd; node_bound(nd, wk, bd, jcore, -INF, true);
+            if (!(ceiling_at(base, bd.ext) < good)) continue;
+            int to = L.oldest(); if (to == lane) { L.stamp[to] = ++L.now; to = L.oldest(); }
+            L.stamp[to] = ++L.now; set_lane(wk, to, bd.ext);
+        }
+        std::copy(keep, keep + MAXD, nd.base); std::copy(filled, filled + 6, nd.filled);
+    }
+    /// False if it gave up. seen: there is one.
+    bool count_once(Node& nd, const double* base, Worker& wk, int lane, bool any, double floor_, bool free_, long limit, bool& seen, const double* list_for = nullptr) {
+        const Halves& h = free_ ? loose : core; const int n = h.n;
+        const Lanes& L = *wk.lanes; const unsigned skip = free_ ? maxima : 0;
+        alignas(64) double ext[P][MAXD], fixed[P];
+        for (int p = 0; p < P; p++) {
+            std::copy(L.ext[p], L.ext[p] + MAXD, ext[p]); fixed[p] = 0;
+            for (int c = 1; c <= m; c++) { if (skip >> c & 1) ext[p][c] = 0; fixed[p] -= ext[p][c] * rhs[c - 1]; }
+        }
+        const int sockets = int(base[m + 1] + 0.5);
+        auto bar = [&] { return any ? floor_ : std::max(floor_, bar_now()); };
+        std::vector<int>& count = wk.count; count.assign(jewels.size(), 0);
+        alignas(64) double acc[P]; long steps = 0;
+        for (int p = 0; p < P; p++) acc[p] = dot(base, ext[p], stride) + fixed[p] - sockets * ext[p][m + 1];
+        // The order of the kinds: all that add to one rule, then all that add to the next, and so on. Once the last kind
+        // of a rule has been dealt with it is clear whether the rule is met, and what is left over there is lost.
+        int users[MAXD] = {}, by_row[MAXD], last[MAXD]; double rank[256];
+        for (int a = 0; a < n; a++) for (int c = 0; c <= m; c++) users[c] += h.H[size_t(a) * stride + c] != 0;
+        for (int c = 0; c <= m; c++) by_row[c] = c;
+        std::sort(by_row, by_row + m + 1, [&](int a, int b) { return users[a] != users[b] ? users[a] < users[b] : a < b; });
+        for (int a = 0; a < n; a++) { int r = 0; while (r <= m && h.H[size_t(a) * stride + by_row[r]] == 0) r++; rank[a] = r; }
+        wk.kinds.clear();
+        for (int a = 0; a < n; a++) wk.kinds.emplace_back(1e6 * rank[a] - dot(&h.H[size_t(a) * stride], ext[lane], stride), a);
+        std::sort(wk.kinds.begin(), wk.kinds.end());
+        std::fill(last, last + MAXD, -1);
+        for (int k = 0; k < n; k++) for (int c = 0; c <= m; c++) if (h.H[size_t(wk.kinds[k].second) * stride + c] != 0) last[c] = k;
+        wk.JV.resize(size_t(n + 1) * P); wk.Jtop.resize(size_t(n + 1) * P);
+        std::fill(wk.Jtop.begin() + n * P, wk.Jtop.begin() + (n + 1) * P, -1e9);
+        for (int k = n - 1; k >= 0; k--) for (int p = 0; p < P; p++) {
+            wk.JV[size_t(k) * P + p] = dot(&h.H[size_t(wk.kinds[k].second) * stride], ext[p], stride);
+            wk.Jtop[size_t(k) * P + p] = std::max(wk.Jtop[size_t(k + 1) * P + p], wk.JV[size_t(k) * P + p]);
+        }
+        Table& Rtop = wk.Rtop; Rtop.assign(size_t(n + 1) * stride, 0);                   // the most of each row that a half from k on has
+        for (int c = 0; c <= m; c++) for (int k = n - 1; k >= 0; k--) {
+            const double x = h.H[size_t(wk.kinds[k].second) * stride + c];
+            Rtop[size_t(k) * stride + c] = k == n - 1 ? x : std::max(x, Rtop[size_t(k + 1) * stride + c]);
+        }
+        std::vector<int>& have = wk.have; have.assign(n + 1, 0);
+        // Noise can help a maximum, or a goal that goes down with some stat
+        alignas(64) double help[MAXD] = {};
+        for (int q = 0; q < lesses; q++) for (int c = 0; c <= m; c++) help[c] += base[m + 2 + q] * std::max(0.0, -(c ? A[c - 1] : G)[less_stat[q]]);
+        for (int c = 0; c <= m; c++) help[c] += base[c] - (c ? rhs[c - 1] : 0) + 1e-9;
+        // left: how far each row is from failing, with the halves still to be paired up counted in full
+        auto pair_up = [&](auto&& self, int at, int with, const double* left) -> bool {
+            while (at < n && !have[at]) with = ++at;
+            if (at == n) {
+                if (any) { seen = true; return false; }
+                for (int j : wk.used) if (j >= 0) count[j]++;
+                accept(nd, wk, count);
+                for (int j : wk.used) if (j >= 0) count[j]--;
+                return true;
+            }
+            const int ka = wk.kinds[at].second;
+            for (int b = with; b < n; b++) {
+                if (!have[b] || (b == at && have[b] < 2)) continue;
+                const size_t e = size_t(ka) * n + wk.kinds[b].second;
+                if (h.jewel[e] == -1) continue;
+                if (++steps > limit || ((steps & 0x1fff) == 0 && out_of_time())) return false;
+                alignas(64) double now[MAXD]; bool ok = true;
+                for (int c = 0; c < stride; c += 8) {
+                    const V8 x = load(left + c) - load(&h.loss[e * stride + c]);
+                    store(now + c, x);
+                    ok &= !below(x, V8{});
+                }
+                if (!ok) continue;
+                have[at]--; have[b]--; wk.used.push_back(h.jewel[e]);
+                bool fine = self(self, at, b, now);
+                have[at]++; have[b]++; wk.used.pop_back();
+                if (!fine) return false;
+            }
+            return true;
+        };
+        auto pairs_of = [&] {
+            alignas(64) double left[MAXD]; std::copy(help, help + MAXD, left);
+            left[0] -= bar();
+            for (int k = 0; k < n; k++) if (have[k]) for (int c = 0; c <= m; c++) left[c] += have[k] * h.H[size_t(wk.kinds[k].second) * stride + c];
+            for (int c = 0; c <= m; c++) { if (skip >> c & 1) left[c] = 1e9; if (left[c] < 0) return true; }
+            wk.used.clear();
+            if (!list_for) return pair_up(pair_up, 0, 0, left);
+            const bool fine = pair_up(pair_up, 0, 0, left);
+            if (!seen) return fine;
+            seen = false;                                   // on to the next
+            auto& l = wk.list;
+            if (l.n == MOST_LISTED) return false;
+            l.slack.resize(size_t(l.n + 1) * stride, 0); l.count.resize(size_t(l.n + 1) * 64, 0);
+            double* to = &l.slack[size_t(l.n) * stride]; uint8_t* many = &l.count[size_t(l.n) * 64]; l.n++;
+            std::fill(to, to + stride, 0.0); std::fill(many, many + 64, uint8_t(0));
+            for (int c = 0; c <= m; c++) to[c] = list_for[c] - (c ? rhs[c - 1] : 0) + 1e-9;                  // without `help`: the slots are exact
+            for (int k = 0; k < n; k++) if (have[k]) {
+                many[wk.kinds[k].second] = uint8_t(have[k]);
+                for (int c = 0; c <= m; c++) to[c] += have[k] * h.H[size_t(wk.kinds[k].second) * stride + c];
+            }
+            return true;
+        };
+        // What a finished rule has to spare is no use to the others, so it comes off the ceilings. False if it isn't met
+        auto close = [&](int k, const double* now, double* a) {
+            for (int c = 1; c <= m; c++) {
+                if (last[c] != k || skip >> c & 1) continue;
+                if (now[c] < 0) return false;
+                if (lesses || now[c] < 1e-8) continue;
+                for (int p = 0; p < P; p++) a[p] -= ext[p][c] * (now[c] - 2e-9);
+            }
+            return true;
+        };
+        auto can_reach = [&](const double* now, int left, const double* top) {
+            unsigned bad = 0; for (int c = 0; c < stride; c += 8) bad |= below(madd(all(left), load(top + c), load(now + c)), V8{});
+            return !bad;
+        };
+        auto go = [&](auto&& self, int from, int left, const double* a_, const double* now) -> bool {
+            if (!left) return pairs_of();
+            alignas(64) double a[P], b[P], then[MAXD]; std::copy(a_, a_ + P, a);
+            for (int k = from; k < n; k++) {                // the next kind to use
+                if (k > from && !close(k - 1, now, a)) return true;
+                const double *v = &wk.JV[size_t(k) * P], *top = &wk.Jtop[size_t(k) * P], *after = &wk.Jtop[size_t(k + 1) * P], *half = &h.H[size_t(wk.kinds[k].second) * stride];
+                if (++steps > limit || ((steps & 0x1fff) == 0 && out_of_time())) return false;
+                for (int p = 0; p < P; p += 8) if (below(madd(all(left), load(top + p), load(a + p)), all(bar()))) return true;
+                if (!can_reach(now, left, &Rtop[size_t(k) * stride])) return true;
+                bool was = false;
+                for (int c = left; c > 0; c--) {
+                    if (c < left && k + 1 == n) break;
+                    for (int p = 0; p < P; p += 8) store(b + p, madd(all(c), load(v + p), load(a + p)));
+                    for (int r = 0; r < stride; r += 8) store(then + r, madd(all(c), load(half + r), load(now + r)));
+                    bool ok = can_reach(then, left - c, &Rtop[size_t(k + 1) * stride]);
+                    ok = ok && close(k, then, b);
+                    const V8 low = all(bar());
+                    for (int p = 0; p < P && ok; p += 8) ok = !below(madd(all(left - c), load(after + p), load(b + p)), low);
+                    if (!ok) { if (was) break; continue; }                               // the counts that pass are all next to each other
+                    was = true; have[k] = c;
+                    bool fine = self(self, k + 1, left - c, b, then);
+                    have[k] = 0;
+                    if (!fine) return false;
+                }
+            }
+            return true;
+        };
+        alignas(64) double now[MAXD] = {}; std::copy(help, help + m + 1, now);
+        now[0] = 1e9;                                       // the lanes look after the goal
+        for (int c = 1; c <= m; c++) if (skip >> c & 1) now[c] = 1e9;
+        if (!close(-1, now, acc)) { stats.steps.fetch_add(1, std::memory_order_relaxed); return true; }
+        bool done = go(go, 0, 2 * sockets, acc, now);
+        stats.steps.fetch_add(steps, std::memory_order_relaxed); wk.patience -= steps;
+        return done;
+    }
+    /// True if the ceiling was too low before anything was tried.
+    bool branch_jewels(Node& nd, Worker& wk, const std::vector<int>& list, std::vector<int>& count) {
+        if (stop.load(std::memory_order_relaxed)) return false;
+        if ((++wk.ticks & 63) == 0 && out_of_time()) return false;
+        stats.steps.fetch_add(1, std::memory_order_relaxed);
+        Bound bd;
+        if (!node_bound(nd, wk, bd, list, bar_now())) return true;
+        std::vector<int> act;
+        double room = room_of(bd);
+        for (int j : list) if (bd.ext[m + 1] - dot(&JU[size_t(j) * stride], bd.ext, stride) <= room) act.push_back(j);
+
+        int split = -1; double at = 0, off = 1e-6;
+        bool whole = true;
+        for (auto [j, x] : bd.jewels) {
+            double f = std::fabs(x - std::round(x));
+            if (f > off) { off = f; split = j; at = x; whole = false; }
+        }
+        if (whole) {
+            for (auto [j, x] : bd.jewels) count[j] += int(std::lround(x));
+            accept(nd, wk, count);
+            for (auto [j, x] : bd.jewels) count[j] -= int(std::lround(x));
+            if (hopeless(bd.L, bar_now())) return false;
+            for (auto [j, x] : bd.jewels) if (std::find(act.begin(), act.end(), j) != act.end()) { split = j; at = std::round(x); break; }
+            if (split < 0 && !act.empty()) { split = act[0]; at = 0; }
+            if (split < 0) return false;
+        }
+        std::vector<int> rest;
+        for (int j : act) if (j != split) rest.push_back(j);
+        int most = int(nd.base[m + 1] + 0.5);
+        const double* u = &JU[size_t(split) * stride];
+        double keep[MAXD]; std::copy(nd.base, nd.base + MAXD, keep);
+        auto with = [&](int k) {                            // exactly k of this jewel
+            for (int c = 0; c < D; c++) nd.base[c] = keep[c] + k * u[c];
+            nd.base[m + 1] = most - k; count[split] += k;
+            bool cut = branch_jewels(nd, wk, rest, count);
+            count[split] -= k; std::copy(keep, keep + MAXD, nd.base);
+            return cut;
+        };
+        // The ceiling falls off to both sides of what the linear program wants, so stop at the first cut
+        int lo = int(std::floor(at + 1e-9)), hi = lo + 1;
+        bool up = true, down = true;
+        while (up || down) {
+            if (down && (lo < 0 || with(lo--))) down = false;
+            if (up && (hi > most || with(hi++))) up = false;
+        }
+        return false;
+    }
+
+    // --------------------------------------------------------------- slot by slot, with the site's own numbers
+    /// Every way to fill one piece that isn't too costly at these prices and that no other way beats in every rule.
+    /// Every way to fill a piece that wastes at most `room`, best first. False if it had to give up.
+    bool ways_of(const Cand& c, Worker& wk, const double* ext, double room, std::vector<Way>& out) {
+        out.clear(); bool enough = false;
+        const long most = std::min(MOST_WAYS, std::max(0L, wk.patience / 10));
+        std::vector<std::pair<double, int>>& list = wk.kinds; list.clear();
+        for (int j : c.picky ? jall : jpool) if (!c.picky || c.bars == 6 || !(jewels[j].mask >> c.bars & 1)) list.emplace_back(dot(&JU[size_t(j) * stride], ext, stride), j);
+        std::sort(list.begin(), list.end(), std::greater<>());
+        const double each = ext[m + 1];
+        alignas(64) double part[4][16] = {}, one[16];
+        for (int q = 0; q < 4; q++) std::copy(c.part[q], c.part[q] + NS, part[q]);
+        int js[6];
+        auto show = [&](int n) {                            // every order of these jewels
+            if (long(out.size()) >= most) { if (most == MOST_WAYS) gave_up = true; enough = true; }
+            if ((++wk.ticks & 255) == 0 && out_of_time()) enough = true;
+            if (enough) return;
+            std::array<int, 6> order{}; std::copy(js, js + n, order.begin()); sort_few(order.data(), order.data() + n, std::less<>());
+            size_t first = out.size();
+            do {
+                V8 lo = load(part[0]), hi = load(part[0] + 8);                           // in the site's order: base, jewels, enchant, modifier, faction
+                for (int k = 0; k < n; k++) { const double* v = &JX[size_t(order[k]) * 16]; lo += load(v); hi += load(v + 8); }
+                for (int q = 1; q < 4; q++) { lo += load(part[q]); hi += load(part[q] + 8); }
+                store(one, floored(lo * all(10))); store(one + 8, floored(hi * all(10)));
+                for (int s = WAR; s < NS; s++) { one[s] = c.x[s]; for (int k = 0; k < n; k++) one[s] += jewels[order[k]].x[s]; }        // no noise in these
+                Way w; w.n = n; w.order = order;
+                vector_of(one, 0, 0, w.row);
+                w.worth = dot(w.row, ext, stride);
+                bool old = false;
+                for (size_t k = first; k < out.size() && !old; k++) { old = true; for (int r = 0; r <= m; r++) old &= out[k].row[r] >= w.row[r]; }
+                if (!old) out.push_back(w);
+            } while (std::next_permutation(order.begin(), order.begin() + n));
+        };
+        if (c.picky) {                                      // the jewels have to bring what it needs. wk.F has these prices
+            const double top = wk.F->value(c.bars, c.sockets, c.need);
+            auto go = [&](auto&& self, int n, size_t from, int need_, double v) -> void {
+                if (!need_ && top - v <= room) show(n);
+                const int left = c.sockets - n;
+                if (!left) return;
+                for (size_t k = from; k < list.size() && !enough; k++) {
+                    auto [gain, j] = list[k]; const int rest = need_ & ~jewels[j].mask;
+                    if (!need_ && (gain > 0 ? gain * left : gain) < top - room - v) return;                  // the rest are no better
+                    if (top - (v + gain + wk.F->value(c.bars, left - 1, rest)) > room) continue;
+                    js[n] = j; self(self, n + 1, k, rest, v + gain);
+                }
+            };
+            go(go, 0, 0, c.need, 0);
+        } else {
+            auto go = [&](auto&& self, int n, size_t from, double cost) -> void {
+                if (cost + (c.sockets - n) * each <= room) show(n);
+                if (n == c.sockets) return;
+                for (size_t k = from; k < list.size() && !enough; k++) {
+                    double more = cost + each - list[k].first;
+                    if (more + (c.sockets - n - 1) * std::clamp(each - list[k].first, 0.0, each) > room) return;
+                    js[n] = list[k].second; self(self, n + 1, k, more);
+                }
+            };
+            go(go, 0, 0, 0);
+        }
+        if (enough) return false;
+        std::sort(out.begin(), out.end(), [](const Way& a, const Way& b) { return a.worth > b.worth; });
+        size_t kept = 0; Table& rows_ = wk.kept_rows; rows_.clear();                     // those that stay, eight to a group, row by row
+        for (size_t k = 0; k < out.size(); k++) {
+            if ((k & 255) == 0 && out_of_time()) return false;
+            bool beaten = false; const double* x = out[k].row;
+            for (size_t g = 0; g * 8 < kept && !beaten; g++) {
+                const double* at = &rows_[g * 8 * (m + 1)]; unsigned worse = 0;
+                for (int r = 0; r <= m && worse != 255; r++) worse |= below(load(at + 8 * r), all(x[r]));
+                beaten = worse != 255;
+            }
+            if (beaten) continue;
+            if (kept % 8 == 0) rows_.resize(rows_.size() + 8 * (m + 1), -INF);
+            for (int r = 0; r <= m; r++) rows_[(kept / 8 * (m + 1) + r) * 8 + kept % 8] = x[r];
+            if (kept != k) out[kept] = out[k];
+            kept++;
+        }
+        out.resize(kept);
+        return true;
+    }
+
+    /// All the pieces are fixed: goes through every way to fill them, with rounding and noise exactly as on the site.
+    /// The jewels of a set of pieces, slot by slot with the site's own numbers. Ways that waste little come first:
+    /// if one of them works, the bar goes up and most of the others are never looked at.
+    void fill_slots(Node& nd, Worker& wk, const Bound& bd, int lane, bool listed) {
+        if (picky_sockets(nd)) {
+            for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], bd.ext, stride);
+            wk.F->reset(jall, wk.jv.data());
+        }
+        for (double room = 0.4;; room *= 2.5) {
+            const double all_of_it = room_of(bd);
+            if (listed) fill_from_list(nd, wk, bd, std::min(room, all_of_it)); else fill_slots(nd, wk, bd, lane, std::min(room, all_of_it));
+            if (room >= all_of_it || stop.load(std::memory_order_relaxed) || wk.patience < 0) return;
+        }
+    }
+    /// The same for a set of pieces whose jewels are all in wk.list: only their order over the slots is left.
+    /// Each way to fill a slot uses up some of the halves, and loses something to rounding down.
+    void fill_from_list(Node& nd, Worker& wk, const Bound& bd, const double room) {
+        const int n = nd.fixed; const Halves& h = core;
+        alignas(64) double least[6][MAXD], least_all[MAXD] = {};
+        for (int i = 0; i < n; i++) {
+            const Cand& c = cands[nd.piece[i]]; const double* u = &U[size_t(nd.piece[i]) * stride];
+            auto& ways = wk.ways[i];
+            const bool fine = ways_of(c, wk, bd.ext, room, ways);
+            wk.patience -= 10 * long(ways.size());
+            if (!fine || ways.empty() || wk.patience < 0) return;
+            auto& loss = wk.way_loss[i]; auto& count = wk.way_count[i];
+            loss.assign(ways.size() * stride, 0); count.assign(ways.size() * 64, 0);
+            std::fill(least[i], least[i] + MAXD, INF); std::fill(least[i] + m + 1, least[i] + MAXD, 0.0);
+            for (size_t k = 0; k < ways.size(); k++) {
+                double* l = &loss[k * stride]; uint8_t* many = &count[k * 64];
+                for (int r = 0; r <= m; r++) l[r] = u[r] - ways[k].row[r];
+                for (int q = 0; q < ways[k].n; q++) for (int half : stand_in[ways[k].order[q]]) { many[half]++; for (int r = 0; r <= m; r++) l[r] += h.H[size_t(half) * stride + r]; }
+                if (empty_half >= 0) many[empty_half] = uint8_t(many[empty_half] + 2 * (c.sockets - ways[k].n));
+                for (int r = 0; r <= m; r++) least[i][r] = std::min(least[i][r], l[r]);
+            }
+            for (int r = 0; r <= m; r++) least_all[r] += least[i][r];
+        }
+        auto& list = wk.list; std::vector<int> best(size_t(list.n)); std::iota(best.begin(), best.end(), 0);
+        std::sort(best.begin(), best.end(), [&](int a, int b) { const double x = list.slack[size_t(a) * stride], y = list.slack[size_t(b) * stride]; return x != y ? x > y : a < b; });
+        const Way* chosen[6];
+        for (int s : best) {
+            alignas(64) double have[MAXD] = {}, low[MAXD]; std::fill(low, low + MAXD, -1e-9);
+            for (int r = 0; r <= m; r++) have[r] = list.slack[size_t(s) * stride + r] - least_all[r];           // left to lose beyond the least
+            if (have[0] < bar_now()) { if (list.slack[size_t(s) * stride] < bar_now()) return; continue; }
+            const uint8_t* all_of = &list.count[size_t(s) * 64];
+            int order[6]; bool open = true;
+            for (int i = 0; i < n && open; i++) {
+                auto& fits = wk.way_fits[i]; fits.clear(); order[i] = i;
+                alignas(64) double most[MAXD]; for (int r = 0; r < stride; r++) most[r] = have[r] + least[i][r] - low[r];
+                most[0] -= bar_now();
+                for (size_t k = 0; k < wk.ways[i].size(); k++) {
+                    if (!within(&wk.way_count[i][k * 64], all_of)) continue;
+                    bool fine = true; for (int r = 0; r < stride && fine; r += 8) fine = !below(load(most + r), load(&wk.way_loss[i][k * stride + r]));
+                    if (fine) fits.push_back(int(k));
+                }
+                open = !fits.empty(); wk.patience -= long(wk.ways[i].size() / 8);
+            }
+            if (stop.load(std::memory_order_relaxed) || out_of_time() || wk.patience < 0) return;
+            if (!open) continue;
+            sort_few(order, order + n, [&](int a, int b) { const size_t x = wk.way_fits[a].size(), y = wk.way_fits[b].size(); return x != y ? x < y : a < b; });
+            auto go = [&](auto&& self, int at, const uint8_t* left, const double* lose) -> void {
+                if (at == n) { finish(nd, chosen); return; }
+                const int i = order[at];
+                alignas(64) uint8_t rest[64]; alignas(64) double then[MAXD] = {};
+                for (int k : wk.way_fits[i]) {
+                    if (stop.load(std::memory_order_relaxed) || ((++wk.ticks & 1023) == 0 && out_of_time()) || --wk.patience < 0) return;
+                    const uint8_t* use = &wk.way_count[i][size_t(k) * 64];
+                    if (!within(use, left)) continue;
+                    bool fine = true; low[0] = bar_now();
+                    for (int r = 0; r < stride; r += 8) {
+                        const V8 x = load(lose + r) + load(least[i] + r) - load(&wk.way_loss[i][size_t(k) * stride + r]);
+                        store(then + r, x); fine &= !below(x, load(low + r));
+                    }
+                    if (!fine) continue;
+                    stats.fills.fetch_add(1, std::memory_order_relaxed);
+                    for (int q = 0; q < 64; q++) rest[q] = uint8_t(left[q] - use[q]);
+                    chosen[i] = &wk.ways[i][size_t(k)];
+                    self(self, at + 1, rest, then);
+                }
+            };
+            go(go, 0, all_of, have);
+        }
+    }
+    void fill_slots(Node& nd, Worker& wk, const Bound& bd, int lane, const double room) {
+        const int n = nd.fixed; int order[6]; size_t most[6];
+        for (int i = 0; i < n; i++) {
+            const bool fine = ways_of(cands[nd.piece[i]], wk, bd.ext, room, wk.ways[i]);
+            wk.patience -= 10 * long(wk.ways[i].size());
+            if (!fine || wk.ways[i].empty() || wk.patience < 0) return;
+            order[i] = i; most[i] = wk.ways[i].size();
+        }
+        sort_few(order, order + n, [&](int a, int b) { return most[a] != most[b] ? most[a] < most[b] : a < b; });
+        alignas(64) double rest[7][MAXD] = {};              // the best each row can still get
+        for (int i = n - 1; i >= 0; i--) {
+            const auto& w = wk.ways[order[i]];
+            for (int c = 0; c <= m; c++) { double top = -INF; for (auto& x : w) top = std::max(top, x.row[c]); rest[i][c] = rest[i + 1][c] + top; }
+        }
+        alignas(64) double low[MAXD]; std::fill(low, low + MAXD, -INF);     // what each row has to reach
+        for (int c = 0; c < m; c++) low[1 + c] = rhs[c] - 1e-9;
+        const Way* chosen[6];
+        const Lanes& L = *wk.lanes;
+        // What each way is worth in every lane, and the most that the slots from i on can add
+        alignas(64) double most_left[7][P] = {}, start[P];
+        std::copy(L.fixed, L.fixed + P, start);
+        for (int i = n - 1; i >= 0; i--) {
+            const auto& w = wk.ways[order[i]]; Table& v = wk.way_worth[i]; v.resize(w.size() * P);
+            alignas(64) double top[P]; std::fill(top, top + P, -INF);
+            for (size_t k = 0; k < w.size(); k++) for (int p = 0; p < P; p++) { v[k * P + p] = dot(w[k].row, L.ext[p], stride); top[p] = std::max(top[p], v[k * P + p]); }
+            for (int p = 0; p < P; p++) most_left[i][p] = most_left[i + 1][p] + top[p];
+        }
+        alignas(64) double after[7][MAXD] = {};             // what the pieces still to come add up to before their jewels
+        for (int i = n - 1; i >= 0; i--) {
+            const size_t id = size_t(nd.piece[order[i]]);
+            for (int k = 0; k < D; k++) after[i][k] = after[i + 1][k] + U[id * stride + k];
+            if (cands[id].picky) after[i][m + 1] += cands[id].sockets;
+        }
+        auto hopeful = [&](int i, const double* now) {     // can the slots from i on still make up for what these ones lost to rounding?
+            alignas(64) double sum[MAXD]; double bar = bar_now();
+            for (int k = 0; k < stride; k++) sum[k] = now[k] + after[i][k];
+            round_needs(sum, bar);
+            for (int p = 0; p < P; p++) if (dot(sum, L.ext[p], stride) + L.fixed[p] < bar) return false;
+            auto could = [&](bool free_) { bool seen = false; return !count_once(nd, sum, wk, lane, true, bar, free_, MOST_STEPS[0], seen) || seen; };
+            return (!maxima || could(true)) && could(false);
+        };
+        auto go = [&](auto&& self, int i, const double* have, const double* got) -> void {
+            if (i == n) { finish(nd, chosen); return; }
+            const auto& list = wk.ways[order[i]];
+            for (size_t k = 0; k < list.size(); k++) {
+                const Way& w = list[k];
+                if (stop.load(std::memory_order_relaxed) || ((++wk.ticks & 7) == 0 && out_of_time()) || (wk.patience -= 20) < 0) return;
+                double bar = bar_now();
+                alignas(64) double sum[P]; bool open = true;
+                for (int p = 0; p < P; p += 8) {
+                    const V8 x = load(got + p) + load(&wk.way_worth[i][k * P + p]);
+                    store(sum + p, x); open &= !below(x + load(most_left[i + 1] + p), all(bar));
+                }
+                if (!open) { if (sum[lane] + most_left[i + 1][lane] < bar) return; continue; }                   // best first in this lane
+                stats.fills.fetch_add(1, std::memory_order_relaxed);
+                alignas(64) double now[MAXD]; bool ok = true; low[0] = bar;
+                for (int c = 0; c < stride; c += 8) {
+                    const V8 x = load(have + c) + load(w.row + c);
+                    store(now + c, x);
+                    ok &= !below(x + load(rest[i + 1] + c), load(low + c));
+                }
+                if (!ok || (i + 1 < n && !hopeful(i + 1, now))) continue;
+                chosen[order[i]] = &w;
+                self(self, i + 1, now, sum);
+            }
+        };
+        alignas(64) double none[MAXD] = {};
+        go(go, 0, none, start);
+    }
+
+    /// Scores the build with the site's math and keeps it if it is the best so far.
+    void finish(const Node& nd, const Way* const* chosen) {
+        stats.tries.fetch_add(1, std::memory_order_relaxed);
+        Slots b; int acc = 0;
+        for (int i = 0; i < nd.fixed; i++) {
+            const Cand& c = cands[nd.piece[i]]; const Variant& v = variants[c.variant];
+            int kind = eng.items[v.item].kind;
+            Worn& p = b[kind == ACC ? acc++ : kind == CHEST ? 3 : kind == LEGS ? 4 : 5];
+            p.item = v.item; p.level = v.level; p.enchant = c.enchant; p.modifier = v.mod; p.faction = v.faction;
+            for (int k = 0; k < chosen[i]->n; k++) p.jewels.push_back(jewels[chosen[i]->order[k]].def);
+        }
+        const Totals sum = eng.total(b, kit_for(eng, ask, b).points);
+        const double got = double(in_units(goal, sum));
+        bool fine = got >= need.load() - 1e-6 && check(eng, ask, b).empty();
+        for (const Row& r : given) { Units u = goal; std::copy(r.a, r.a + NS, u.k); fine &= in_units(u, sum) >= r.b; }
+        if (!fine) { stats.refused++; return; }
+        std::lock_guard l(lock);
+        if (got < need.load() - 1e-6) return;
+        found = true; best = b; value = got; set_need(next(got));
+        if (on_better) on_better(b, got);
+        stats.accepted.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /// Before rounding: these pieces with this many of each jewel.
+    void accept(Node& nd, Worker& wk, const std::vector<int>& count) {
+        wk.accepts++;
+        double x[NS] = {};
+        for (int i = 0; i < nd.fixed; i++) {
+            for (int s = 0; s < NS; s++) x[s] += cands[nd.piece[i]].x[s];
+            for (int j : nd.fill[i]) for (int s = 0; s < NS; s++) x[s] += jewels[j].x[s];
+        }
+        for (size_t j = 0; j < jewels.size(); j++) if (count[j]) for (int s = 0; s < NS; s++) x[s] += count[j] * jewels[j].x[s];
+        alignas(64) double u[MAXD]; vector_of(x, 0, 0, u); apply_caps(x, u);
+        for (int c = 0; c < m; c++) if (u[1 + c] < rhs[c] - 1e-9) return;
+        const double got = u[0] * gs + extra;
+        std::lock_guard l(lock);
+        if (!found || got > value) { found = true; value = got; }
+        set_need(std::max(need.load(), next(value)));
+    }
+
+    // --------------------------------------------------------------- the hunt
+    // When the rules are so tight that builds which meet them are one in billions, going through everything from
+    // the ceiling down takes long to reach the first one. So next to the proof this looks for good builds with
+    // simulated annealing: swap a piece, keep the change if it is better or not much worse, and get pickier over
+    // time. Only the pieces are guessed. The lanes and round_needs say how much a set has to spare at best, and
+    // a set that has any goes to leaf(), which settles the jewels exactly. It proves nothing, it only finds builds.
+    void anneal(Worker& wk, u64 seed, Clock::time_point until) {
+        u64 state = seed * 0x9E3779B97F4A7C15ull ^ 0x2545F4914F6CDD1Dull;
+        auto random = [&] { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; };
+        auto unit = [&] { return double(random() >> 11) * 0x1p-53; };
+        Lanes& L = *wk.lanes;
+        std::vector<int> list[BLOCKS]; int block[6], n = 0;
+        for (size_t i = 0; i < cands.size(); i++) list[cands[i].block].push_back(int(i));
+        for (int b = 0; b < BLOCKS; b++) {
+            std::sort(list[b].begin(), list[b].end(), [&](int a, int c) { const double x = lane_value(L, size_t(a), 0), y = lane_value(L, size_t(c), 0); return x != y ? x > y : a < c; });
+            if (!list[b].empty()) for (int k = 0; k < slots_in[b]; k++) block[n++] = b;
+        }
+        auto pick = [&](int k) {                            // the first few are as likely as the many after them
+            const auto& l = list[block[k]];
+            if (!must[block[k]] && random() % 64 == 0) return -1;
+            return l[std::min(l.size() - 1, size_t(std::exp(unit() * std::log(double(l.size()) + 1)) - 1))];
+        };
+        auto build = [&](const int* id, Picked& nd) {         // false if these can't be worn together
+            for (int k = 0; k < n; k++) {
+                if (id[k] < 0) continue;
+                const Cand& c = cands[id[k]];
+                if (c.block >= B_REST) for (int q = 0; q < k; q++) if (id[q] >= 0 && cands[id[q]].block >= B_REST && (cands[id[q]].name == c.name || (c.sub && cands[id[q]].sub == c.sub))) return false;
+                if (!compatible(nd, c)) return false;
+                fix(nd, id[k]);
+            }
+            return true;
+        };
+        auto spare = [&](const int* id, const Picked& nd) {   // how much the set has over at best, in jewels
+            alignas(64) double a[P]; for (int p = 0; p < P; p++) a[p] = L.fixed[p];
+            for (int k = 0; k < n; k++) if (id[k] >= 0) add_row(a, lane_row(L, size_t(id[k])));
+            const double bar = bar_now();
+            for (int c = 0; c <= m; c++) if (const double lost = waste_of(c, nd.base[c], bar); lost > 0)
+                for (int p = 0; p < P; p += 8) store(a + p, load(a + p) - all(lost) * load(&L.row[c][p]));
+            return *std::min_element(a, a + P) - bar;
+        };
+        std::unordered_map<Sum, char, Worker::Mix> seen;
+        constexpr int MOVES = 300000, EVERY = 256; constexpr double HOT = 0.3, COLD = 0.03;
+        while (n && !stop.load(std::memory_order_relaxed)) {
+            int id[6]; Picked first;
+            for (int tries = 0;; tries++) { for (int k = 0; k < n; k++) id[k] = pick(k); first = Picked(); if (build(id, first)) break; if (tries > 10000) return; }
+            double now = spare(id, first), heat = HOT;
+            for (int move = 0; move < MOVES; move++) {
+                if (move % EVERY == 0) { stats.moves.fetch_add(EVERY, std::memory_order_relaxed); heat *= std::pow(COLD / HOT, double(EVERY) / MOVES); if (Clock::now() > until || out_of_time()) return; }
+                const int k = int(random() % unsigned(n)), old = id[k];
+                id[k] = pick(k);
+                if (id[k] == old) continue;
+                Picked next;
+                if (!build(id, next)) { id[k] = old; continue; }
+                const double then = spare(id, next);
+                if (then < now && unit() >= std::exp((then - now) / heat)) { id[k] = old; continue; }
+                now = then;
+                if (now <= 0) continue;
+                Sum key = 0; for (int q = 0; q < n; q++) if (id[q] >= 0) key += sums[id[q]] + picky_sums[id[q]];
+                if (!seen.try_emplace(key).second) continue;
+                Node nd; static_cast<Picked&>(nd) = next;
+                leaf(nd, wk);
+                now = std::min(spare(id, next), 0.0) - 0.05;                            // been there: move on
+            }
+        }
+    }
+    // --------------------------------------------------------------- running it
+    Worker fresh() const {
+        Worker wk; wk.F = std::make_unique<Fills>(*this); wk.jv.assign(jewels.size(), 0);
+        wk.lanes = std::make_unique<Lanes>(); wk.lanes->V.assign(cands.size() * P, 0); wk.lanes->at.assign(cands.size() * P, 0);
+        for (int p = 0; p < P; p++) set_lane(wk, p, root.ext);
+        return wk;
+    }
+    void run(double target) {
+        set_need(target);
+        shortlist(target);
+        Node top;
+        for (int b = 0; b < BLOCKS; b++) top.left[b] = slots_in[b];
+        for (size_t i = 0; i < cands.size(); i++) top.act[cands[i].block].push_back(int(i));
+        if (threads <= 1) { Worker wk = fresh(); process(top, wk); return; }
+        queue.clear(); queue.push_back(std::move(top)); busy = 0; waiting = 0;
+        auto work = [&](int index) {
+            Worker wk = fresh(); wk.index = index;
+            std::unique_lock g(lock);
+            while (busy || !queue.empty()) {
+                const bool on = index < threads - helpers;
+                if (!on || queue.empty()) { waiting += on; wake.wait(g); waiting -= on; continue; }
+                Node nd = std::move(queue.back()); queue.pop_back(); busy++;
+                g.unlock();
+                process(nd, wk);
+                g.lock();
+                if (--busy == 0 || !queue.empty()) wake.notify_all();
+            }
+            wake.notify_all();
+        };
+        std::vector<std::thread> pool;
+        for (int t = 1; t < threads; t++) pool.emplace_back(work, t);
+        work(0);
+        for (auto& t : pool) t.join();
+    }
+};
+
+/// Runs hunts next to a search, once that has been going for a while.
+struct Search::Hunt {
+    static inline double wait = 0.25;                   // seconds. Most searches are done by then
+    Search& main; std::unique_ptr<Search> side; const Clock::time_point began = Clock::now(); Clock::time_point last = began;
+    std::atomic<Clock::time_point> better = began;      // when it last found something
+    std::thread boss; std::mutex lock; std::condition_variable over; bool done = false;
+    double room = 3, slice = 1, listed = -INF; u64 seed = 1;
+
+    explicit Hunt(Search& s) : main(s) {
+        if (main.real || main.threads < 2) return;
+        boss = std::thread([this] {
+            { std::unique_lock l(lock); if (over.wait_for(l, std::chrono::duration<double>(wait), [this] { return done; })) return; }
+            if (!start()) return;
+            hire(main.threads / 2);
+            for (const auto start = Clock::now(); !side->out_of_time();) {
+                go(main.helpers);
+                std::lock_guard l(main.lock);               // nothing better for a while? Then most of them can help with the proof
+                const auto now = Clock::now();
+                if (main.found && now - better.load() > std::chrono::seconds(3) + (better.load() - start) / 2) main.helpers = 1, main.wake.notify_all();
+            }
+        });
+    }
+    ~Hunt() {
+        { std::lock_guard l(lock); done = true; if (side) side->stop = true; }
+        over.notify_all();
+        if (boss.joinable()) boss.join();
+        main.helpers = 0;
+    }
+    void hire(int n) { std::lock_guard l(main.lock); main.helpers = n; main.wake.notify_all(); }
+    bool start() {
+        auto s = std::make_unique<Search>(main.eng, main.ask, false, 1, main.deadline, main.goal, main.given);
+        s->patience = 2000000;
+        s->on_better = [this](const Slots& b, double got) { better = Clock::now(); main.offer(b, got); };
+        if (!s->ceiling()) return false;
+        std::lock_guard l(lock); side = std::move(s);
+        return !done;
+    }
+    /// With a single thread the two take turns.
+    void turn() {
+        const std::chrono::duration<double> since = Clock::now() - last;
+        if (main.real || main.threads > 1 || since.count() < wait) return;
+        if (!side && !start()) return;
+        slice = since.count() / 2; go(1); last = Clock::now();
+    }
+    /// One round of `slice` seconds, with the pieces that cost up to `room` jewels. The annealing gets by with far
+    /// more pieces than it needs, but not with too few: builds that meet tight rules can be jewels away from the ceiling.
+    void go(int crew) {
+        const double top = side->root.L * side->gs + side->extra;
+        double floor_;
+        { std::lock_guard l(main.lock); floor_ = main.found ? main.next(main.value) : main.lowest; }
+        const double target = std::max(floor_, std::floor(top - room * side->gs));
+        side->set_need(target);
+        if (target != listed) side->shortlist(listed = target);
+        const auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(slice));
+        auto work = [&](u64 s) { Worker wk = side->fresh(); side->anneal(wk, s, until); };
+        std::vector<std::thread> pool;
+        for (int t = 1; t < crew; t++) pool.emplace_back(work, seed++);
+        work(seed++);
+        for (auto& t : pool) t.join();
+        slice *= 1.3;
+        std::lock_guard l(main.lock);
+        if (!main.found && target > floor_ && side->cands.size() < 150000) room += 1;
+    }
+};
+
+inline void Search::solve(const Slots* start, double start_value) {
+    if (start) { found = true; best = *start; value = start_value; }
+    if (bound == INF && !ceiling()) return;
+    Hunt hunt(*this);
+    double top = bound, step = real ? std::max(1e-5, std::fabs(top) * 1e-4) : std::max(1.0, std::floor(std::fabs(top) * 2e-4)), gap = real ? step : 0;
+    while (!late()) {
+        double floor_, target;
+        { std::lock_guard l(lock); floor_ = found ? next(value) : lowest; target = std::max(top - gap, floor_); if (found && target > bound) { bound = value; return; } }
+        bool all = target <= floor_;
+        hunt.turn();
+        run(target);
+        if (late() || gave_up) return;
+        std::lock_guard l(lock);
+        if (found && value >= target - 1e-9) { bound = value; return; }
+        if (all) { if (found) bound = value; else impossible = true; return; }
+        bound = std::min(bound, real ? target : target - 1);
+        gap = std::max(step, gap * (real ? 4 : 2));
+    }
+}
+
+// =================================================================== answers
+struct Answer {
+    bool found = false, proven = false, tie_proven = false;                             // proven without a build: proven impossible
+    Slots build;
+    double goal = 0, bound = 0;
+};
+
+inline Answer best_build(const Engine& eng, const Ask& ask, double seconds, int threads, const std::function<void(const std::string&)>& say) {
+    auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+    Units g = goal_units(eng, ask);
+    auto text = [](const char* f, double v) { char b[200]; std::snprintf(b, sizeof b, f, v); return std::string(b); };
+    Search s(eng, ask, false, threads, end, g);
+    Answer a;
+    if (!s.ceiling()) { a.proven = true; return a; }
+    say(text("  nothing can beat %.2f", s.bound / g.per));
+    const auto began = Clock::now();
+    s.on_better = [&](const Slots&, double got) {           // only worth a line when the search takes long
+        if (Clock::now() - began < std::chrono::seconds(1) || !(s.bound > got)) return;
+        char b[200]; std::snprintf(b, sizeof b, "  found %.2f, checking whether anything up to %.2f beats it", got / g.per, s.bound / g.per); say(b);
+    };
+    s.solve();
+    a.found = s.found; a.proven = s.proven(); a.build = s.best; a.goal = s.value / g.per; a.bound = s.bound / g.per;
+    if (!s.found || (ask.goal.size() == 1 && ask.goal[0].first == EP)) { a.tie_proven = true; return a; }
+    // Of the builds that tie, take the most EP
+    Search::Row same; same.b = i64(std::llround(s.value));
+    std::copy(g.k, g.k + NS, same.a);
+    Units ep = ep_units(eng);
+    Search t(eng, ask, false, threads, end, ep, {same});
+    t.solve(&s.best, double(in_units(ep, eng.total(s.best, kit_for(eng, ask, s.best).points))));
+    a.build = t.best; a.tie_proven = t.proven();
+    return a;
+}
+
+/// The most the goal could be before the site's rounding, or nothing if the rules can't be met.
+inline std::optional<double> ceiling(const Engine& eng, const Ask& ask, int threads, double seconds) {
+    auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+    Units g = goal_units(eng, ask);
+    Search s(eng, ask, true, threads, end, g);
+    s.solve();
+    if (s.impossible) return std::nullopt;
+    return (s.found && s.proven() ? s.value : s.bound) / g.per;
+}

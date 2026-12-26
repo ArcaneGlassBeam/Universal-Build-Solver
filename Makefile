@@ -1,0 +1,24 @@
+# make            build ./ao_solver for this computer
+# make test       run 19 searches with known answers, then 30 seconds of random problems against brute force
+CXX ?= g++
+CXXFLAGS ?= -O3 -march=native -mprefer-vector-width=512
+# -ffp-contract=off: the stat math has to round exactly like the site's, so the compiler may not merge steps
+override CXXFLAGS += -std=c++23 -ffp-contract=off -Wall -Wextra -Wno-psabi
+HEADERS = search.hpp engine.hpp verify.hpp
+# the site's data file. Left out, the solver downloads it to ao_gear_equipment.bin
+DATA ?=
+
+ao_solver: ao_solver.cpp $(HEADERS)
+	$(CXX) $(CXXFLAGS) -o $@ $< -lz -pthread
+
+tests/fuzz: tests/fuzz.cpp $(HEADERS)
+	$(CXX) $(CXXFLAGS) -o $@ $< -lz -pthread
+
+test: ao_solver tests/fuzz
+	python3 tests/searches.py $(if $(DATA),--data $(DATA))
+	./tests/fuzz $(or $(DATA),ao_gear_equipment.bin) 1 1000000 $$(nproc) 0 30
+
+clean:
+	rm -f ao_solver tests/fuzz
+
+.PHONY: test clean
