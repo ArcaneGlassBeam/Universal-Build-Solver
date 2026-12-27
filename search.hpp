@@ -399,6 +399,12 @@ public:
     }
 
     struct Hunt;
+    /// Where the search changes its method, because the usual one would take too long or too much memory. The tests set these low.
+    static inline size_t wide_limit = 12000;                // pieces: with fewer, everything is compared with everything, and otherwise only with the same item
+    static inline size_t first_look = 150;                  // pieces per slot that a linear program looks at first
+    static inline int most_listed = 4096;                   // sets of jewels to keep for one set of pieces
+    static inline long most_ways = 1000000;                 // to fill one slot. More than this doesn't fit in memory, so then there is no proof
+    static inline long most_steps[2] = {50000, 1000000};    // for one set of pieces: before it gets better prices, and before it uses linear programs instead
     /// Finds the best build. start: one that is already known, to be beaten.
     void solve(const Slots* start = nullptr, double start_value = 0);
     /// Takes a build that something else found.
@@ -442,6 +448,15 @@ private:
     int lesses = 0, less_stat[NS] = {};                     //   noise can help. stride: its length, rounded up to 8
     double gs = 1, rs[MAXM], rhs[MAXM], extra = 0, lowest = 0;
     double slip = 1e-9;                                     // room for float noise in a ceiling. Goals are whole numbers, so it can be generous
+    double heaviest[MAXD] = {};                             // the most a build can have in each row, all signs taken as plus
+    /// What float noise can add up to in a ceiling at these prices, as far as `slip` doesn't leave room for it: high prices need more.
+    /// There are fewer than 128 roundings in a row, and each is off by at most 2^-53 of all the numbers together.
+    double noise_at(const double* ext) const {
+        if (real) return 0;
+        double v = 0;
+        for (int c = 0; c < D; c++) v += std::fabs(ext[c]) * heaviest[c];
+        return std::max(0.0, v * 0x1p-46 - slip / 2);
+    }
     alignas(64) double A[MAXM][16] = {}, G[16] = {};        // scaled
     // The site counts at most 6 warding and 5 insanity. The rows can't say that, so they hold what these are worth at best.
     bool capped[2] = {}; double cap[2] = {};                // warding, insanity: can there be more than that? In tenths
@@ -773,6 +788,16 @@ private:
             masks.insert(jewels[j].mask); jall.push_back(int(j)); jpool.push_back(int(j));
         }
         masks_used.assign(masks.begin(), masks.end());
+        double all_of[NS] = {}, one_of[NS] = {};            // see noise_at
+        for (auto& v : variants) for (int s = 0; s < NS; s++) all_of[s] = std::max(all_of[s], 6 * std::fabs(v.x[s]));
+        for (auto& c : charms) for (auto& e : c) for (int s = 0; s < NS; s++) one_of[s] = std::max(one_of[s], 6 * std::fabs(e.x[s]));
+        for (int s = 0; s < NS; s++) { all_of[s] += one_of[s]; one_of[s] = 0; }
+        for (auto& j : jewels) for (int s = 0; s < NS; s++) one_of[s] = std::max(one_of[s], 24 * std::fabs(double(j.x[s])));
+        std::fill(heaviest, heaviest + MAXD, 24.0);
+        for (int c = 0; c <= m; c++) {
+            heaviest[c] = c ? std::fabs(rhs[c - 1]) : 0;
+            for (int s = 0; s < NS; s++) heaviest[c] += std::fabs((c ? A[c - 1] : G)[s]) * (all_of[s] + one_of[s]);
+        }
         // The least the goal could be, for telling "impossible" from "bad"
         double low[BLOCKS] = {}, low_charm = 0, low_jewel = 0, socks = 0;
         auto worth = [&](const double* x) { double t = 0; for (int s = 0; s < NS; s++) t += g[s] * x[s]; return t; };
@@ -974,7 +999,7 @@ private:
             }
             price(ext, w, F, vals);
             const bool sure = !quick || !*part;
-            double L = base + pool * socket;
+            double L = base + pool * socket + noise_at(ext);
             for (int c = 0; c < m; c++) L -= ext[1 + c] * need_rows[c];
             for (int b = 0; b < blocks; b++) L += must_[b] ? vals[b] : std::max(0.0, vals[b]);
             if (sure && L < out.L) { out.L = L; std::copy(ext, ext + MAXD, out.ext); }
@@ -1392,7 +1417,7 @@ private:
         struct Kept { std::vector<int> id; Table row; };
         const int rows_ = m + 2;                            // goal, rules, sockets
         std::vector<Cand> out; Kept block[BLOCKS]; std::unordered_map<int, Kept> named;
-        const bool wide = cands.size() < 12000;             // comparing everything with everything; otherwise only the same item
+        const bool wide = cands.size() < wide_limit;             // comparing everything with everything; otherwise only the same item
         for (int q : order) {
             const Cand& b = cands[q]; const double* uq = &u[size_t(q) * stride];
             Kept& keep = wide ? block[b.block] : named[b.name];
@@ -1562,11 +1587,11 @@ private:
         if (noisy) { musts[n] = false; blocks[n++] = -1; }
         for (int b = 0; b < pieces; b++) for (int i : nd.act[blocks[b]]) picky |= brief[i].picky;
         int one[20]; Top top; const double* now_w = nullptr; alignas(64) double keep_w[16];
-        constexpr size_t FEW = 150; std::vector<int> more[BLOCKS]; bool part = false;    // the lists start with the best pieces at the last prices
-        for (int b = 0; b < pieces; b++) part |= nd.act[blocks[b]].size() > 4 * FEW;
+        std::vector<int> more[BLOCKS]; bool part = false;    // the lists start with the best pieces at the last prices
+        for (int b = 0; b < pieces; b++) part |= nd.act[blocks[b]].size() > 4 * first_look;
         auto each = [&](int b, auto&& look) {
             const auto& act = nd.act[b];
-            for (size_t k = 0; k < std::min(FEW, act.size()); k++) look(act[k]);
+            for (size_t k = 0; k < std::min(first_look, act.size()); k++) look(act[k]);
             for (int i : more[b]) look(i);
         };
         const bool quick = part;
@@ -1825,6 +1850,7 @@ private:
         L.fixed[p] = 0;
         for (int c = 0; c <= m; c++) L.row[c][p] = ext[c];
         for (int c = 0; c < m; c++) L.fixed[p] -= ext[1 + c] * rhs[c];
+        L.fixed[p] += noise_at(ext);
         if (ask.atlantean()) {
             if (!L.F[p]) L.F[p] = std::make_unique<Fills>(*this);
             for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], ext, stride);
@@ -2129,7 +2155,7 @@ private:
                     bool listed = false;
                     if (hope && listable && !odd) {
                         bool seen = false; wk.list.n = 0; wk.list.slack.clear(); wk.list.count.clear();
-                        listed = count_once(nd, nd.base, wk, lane, true, bar, false, MOST_STEPS[1], seen, exact);
+                        listed = count_once(nd, nd.base, wk, lane, true, bar, false, most_steps[1], seen, exact);
                     }
                     std::copy(exact, exact + MAXD, nd.base);
                     if (real) count_halves(nd, nd.base, wk, lane, false, 0);
@@ -2153,10 +2179,7 @@ private:
     unsigned maxima = 0;                                    // rows that jewels can only make worse
     std::vector<std::array<int, 2>> stand_in;               // for each jewel in play: two halves of `core` that make one at least as good
     int empty_half = -1; bool listable = false;             // an empty socket is two of these, if that can be of use. Does every jewel have a stand-in?
-    static constexpr int MOST_LISTED = 4096;
-    static constexpr long MOST_WAYS = 1000000;              // to fill one slot. More than this doesn't fit in memory, so then there is no proof
     std::atomic<bool> gave_up{false};
-    static constexpr long MOST_STEPS[2] = {50000, 1000000}; // for one set of pieces: before it gets better prices, and before it uses linear programs instead
     /// Drops jewels that another one matches in every rule, noise aside.
     void thin_plainly(std::vector<int>& list, unsigned skip) const {
         std::vector<int> keep;
@@ -2239,9 +2262,9 @@ private:
     bool count_halves(Node& nd, const double* base, Worker& wk, int lane, bool any, double floor_, bool free_ = false) {
         bool seen = false;
         auto count = [&](double from) {
-            if (count_once(nd, base, wk, lane, any, from, free_, MOST_STEPS[0], seen) || seen) return true;
+            if (count_once(nd, base, wk, lane, any, from, free_, most_steps[0], seen) || seen) return true;
             spread_lanes(nd, base, wk, lane);
-            if (count_once(nd, base, wk, lane, any, from, free_, MOST_STEPS[1], seen) || seen) return true;
+            if (count_once(nd, base, wk, lane, any, from, free_, most_steps[1], seen) || seen) return true;
             stats.unsure.fetch_add(1, std::memory_order_relaxed);
             return false;
         };
@@ -2256,7 +2279,7 @@ private:
         branch_jewels(nd, wk, jcore, wk.count);
         return true;
     }
-    double ceiling_at(const double* base, const double* ext) const { double v = dot(base, ext, stride); for (int c = 0; c < m; c++) v -= ext[1 + c] * rhs[c]; return v; }
+    double ceiling_at(const double* base, const double* ext) const { double v = dot(base, ext, stride) + noise_at(ext); for (int c = 0; c < m; c++) v -= ext[1 + c] * rhs[c]; return v; }
     /// The lanes don't rule enough out for these pieces: fills half of them with prices for almost the same problem.
     void spread_lanes(Node& nd, const double* base, Worker& wk, int lane) {
         alignas(64) double keep[MAXD]; std::copy(nd.base, nd.base + MAXD, keep);
@@ -2278,7 +2301,7 @@ private:
         const Lanes& L = *wk.lanes; const unsigned skip = free_ ? maxima : 0;
         alignas(64) double ext[P][MAXD], fixed[P];
         for (int p = 0; p < P; p++) {
-            std::copy(L.ext[p], L.ext[p] + MAXD, ext[p]); fixed[p] = 0;
+            std::copy(L.ext[p], L.ext[p] + MAXD, ext[p]); fixed[p] = noise_at(ext[p]);
             for (int c = 1; c <= m; c++) { if (skip >> c & 1) ext[p][c] = 0; fixed[p] -= ext[p][c] * rhs[c - 1]; }
         }
         const int sockets = int(base[m + 1] + 0.5);
@@ -2355,7 +2378,7 @@ private:
             if (!seen) return fine;
             seen = false;                                   // on to the next
             auto& l = wk.list;
-            if (l.n == MOST_LISTED) return false;
+            if (l.n == most_listed) return false;
             l.slack.resize(size_t(l.n + 1) * stride, 0); l.count.resize(size_t(l.n + 1) * 64, 0);
             double* to = &l.slack[size_t(l.n) * stride]; uint8_t* many = &l.count[size_t(l.n) * 64]; l.n++;
             std::fill(to, to + stride, 0.0); std::fill(many, many + 64, uint8_t(0));
@@ -2468,7 +2491,7 @@ private:
     /// Every way to fill a piece that wastes at most `room`, best first. False if it had to give up.
     bool ways_of(const Cand& c, Worker& wk, const double* ext, double room, std::vector<Way>& out) {
         out.clear(); bool enough = false;
-        const long most = std::min(MOST_WAYS, std::max(0L, wk.patience / 10));
+        const long most = std::min(most_ways, std::max(0L, wk.patience / 10));
         std::vector<std::pair<double, int>>& list = wk.kinds; list.clear();
         const int gives = variants[size_t(c.variant)].gives; const bool exact = variants[size_t(c.variant)].zero >= 0; bool other = false;
         auto fetch = [&](const std::vector<int>& from) {
@@ -2482,7 +2505,7 @@ private:
         for (int q = 0; q < 4; q++) std::copy(c.part[q], c.part[q] + NS, part[q]);
         int js[6];
         auto show = [&](int n) {                            // every order of these jewels
-            if (long(out.size()) >= most) { if (most == MOST_WAYS) gave_up = true; enough = true; }
+            if (long(out.size()) >= most) { if (most == most_ways) gave_up = true; enough = true; }
             if ((++wk.ticks & 255) == 0 && out_of_time()) enough = true;
             if (enough) return;
             std::array<int, 6> order{}; std::copy(js, js + n, order.begin()); sort_few(order.data(), order.data() + n, std::less<>());
@@ -2674,7 +2697,7 @@ private:
             for (int k = 0; k < stride; k++) sum[k] = now[k] + after[i][k];
             if (!odd) round_needs(sum, bar);
             for (int p = 0; p < P; p++) if (dot(sum, L.ext[p], stride) + L.fixed[p] < bar) return false;
-            auto could = [&](bool free_) { bool seen = false; return !count_once(nd, sum, wk, lane, true, bar, free_, MOST_STEPS[0], seen) || seen; };
+            auto could = [&](bool free_) { bool seen = false; return !count_once(nd, sum, wk, lane, true, bar, free_, most_steps[0], seen) || seen; };
             return (!maxima || could(true)) && could(false);
         };
         auto go = [&](auto&& self, int i, const double* have, const double* got) -> void {
@@ -2819,7 +2842,9 @@ private:
         return wk;
     }
     void run(double target) {
-        set_need(target);
+        {   // the hunt can have found something better in the meantime, which must not get lost if the time runs out
+            std::lock_guard l(lock); set_need(found ? std::max(target, next(value)) : target);
+        }
         shortlist(target);
         Node top;
         for (int b = 0; b < BLOCKS; b++) top.left[b] = slots_in[b];

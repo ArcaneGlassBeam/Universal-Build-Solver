@@ -379,6 +379,8 @@ int main(int argc, char** argv) {
     double limit = argc > 5 ? atof(argv[5]) : 50;
     std::string blob = read_file(argv[0]);
     Search::Hunt::wait = 0;
+    const bool tiny = std::getenv("TINY");                  // reaches the parts of the search that are meant for large problems. Then it may give up without a proof
+    if (tiny) { Rng r(seed); Search::wide_limit = size_t(pick(r, 40)); Search::first_look = size_t(1 + pick(r, 4)); Search::most_listed = 1 + pick(r, 6); Search::most_ways = 1 + (chance(r, 0.5) ? pick(r, 12) : pick(r, 300)); Search::most_steps[0] = 1 + pick(r, 60); Search::most_steps[1] = Search::most_steps[0] + pick(r, 600); }
     if (const char* only = std::getenv("ONLY")) { count = atoi(only) + 1; threads = 1; }
     std::atomic<int> next{std::getenv("ONLY") ? atoi(std::getenv("ONLY")) : 0}, same{0}, impossible{0}, big{0}, wrong{0}, picky{0}, maxi{0}, late{0}; std::mutex out; auto t0 = Clock::now();
     auto work = [&] {
@@ -393,7 +395,7 @@ int main(int argc, char** argv) {
                     if (!real) {
                         const auto began = Clock::now();
                         Answer a = best_build(eng, p.ask, 30, k % 2 ? 1 : 3, [](const std::string&) {});
-                        slow = !(a.proven && (a.tie_proven || !want)) && Clock::now() - began > std::chrono::seconds(30);
+                        slow = !(a.proven && (a.tie_proven || !want)) && (tiny || Clock::now() - began > std::chrono::seconds(30));
                         if (slow) {
                             if (want && a.bound * ref.g.per < want->first - 1e-6) bad = "bound too low";
                             else if (a.found && (!want || !check(eng, p.ask, a.build).empty())) bad = "breaks a rule";
