@@ -312,6 +312,10 @@ class Engine:
                     out.setdefault(tuple(sorted(stats.items())), (j, stats))
         return list(out.values())
 
+    def given(self, total, ench):
+        """The stat Atlantean gives: the first one at exactly 0. total: the item with its jewels."""
+        return next((s for s in self.missing_order if total.get(s, 0) + ench.get(s, 0) == 0), "Power")
+
     def slot_total(self, piece, spirit_scale=1.0):
         """One slot, rounded down to 0.1 exactly like the site does."""
         item, level, enchant = piece["item"], piece["level"], piece["enchant"]
@@ -328,7 +332,7 @@ class Engine:
         ench = self.enchant_stats(enchant, level) if enchant else {}
         gives = None
         if piece["modifier"] == "Atlantean" and not (enchant and enchant["name"] == "Virtuous"):
-            gives = next((s for s in self.missing_order if total.get(s, 0) + ench.get(s, 0) == 0), "Power")
+            gives = self.given(total, ench)
         add(ench)
         if gives:
             add({gives: self.essence(gives, level), "Insanity": 1})
@@ -574,12 +578,12 @@ def item_choices(eng, ask, any_level, score):
         for level in levels if any_level or min(top.values(), default=0) < 0 else levels[:1]:
             base = eng.item_stats(item, level)
 
-            def add(stats, mod=None, faction=None, gives=None, fallback=False):
+            def add(stats, mod=None, faction=None, gives=None, fallback=False, zero=False):
                 total = dict(base)
                 for s, v in stats.items():
                     total[s] = total.get(s, 0) + v
                 found.append(dict(item=item, kind=kind, level=level, modifier=mod, faction=faction, base=base,
-                                  gives=gives, fallback=fallback, stats=total,
+                                  gives=gives, fallback=fallback, zero=zero, stats=total,
                                   sockets=item["jewelSlots"] + (mod == "Gilded")))
             add({})
             for name in valid:
@@ -592,11 +596,12 @@ def item_choices(eng, ask, any_level, score):
                     extra = eng.modifier_stats(eng.factions[faction], base, level) if faction else {}
                     for s in eng.missing_order + ["fallback"]:
                         stat = "Power" if s == "fallback" else s
-                        if s != "fallback" and base.get(s):
+                        zero = s != "fallback" and base.get(s, 0) < 0     # needs jewels that bring it to exactly 0
+                        if s != "fallback" and base.get(s, 0) > 0:
                             continue
                         gain = dict(extra); gain[stat] = gain.get(stat, 0) + eng.essence(stat, level)
-                        add({**gain, "Insanity": gain.get("Insanity", 0) + 1}, "Atlantean", faction, stat, s == "fallback")
-        yield prune(found, lambda c: (c["level"], c["gives"], c["fallback"]), lambda c: score(c["stats"]) + [c["sockets"]])
+                        add({**gain, "Insanity": gain.get("Insanity", 0) + 1}, "Atlantean", faction, stat, s == "fallback", zero)
+        yield prune(found, lambda c: (c["level"], c["gives"], c["fallback"], c["zero"]), lambda c: score(c["stats"]) + [c["sockets"]])
 
 
 def columns(eng, ask, rounding=True):
@@ -614,28 +619,61 @@ def columns(eng, ask, rounding=True):
 
     # Which stats a piece already has decides what Atlantean adds, so only compare like with like
     has = lambda stats: tuple(bool(stats.get(s)) for s in eng.missing_order) if ask.atlantean else ()
-    enchants, pieces = {0: [(None, {})]}, []
+    enchants, pieces = {(0, ()): [(None, {})]}, []
+    every_item = list(item_choices(eng, ask, any_level, score))
+    # Jewels can also bring a negative stat to exactly 0, and the site takes it for a missing one then. So on an item with
+    # one of these stats, an otherwise weaker jewel can be right because it brings another amount of it.
+    below = lambda c: tuple(s for s in eng.missing_order if c["modifier"] == "Atlantean" and c["base"].get(s, 0) < 0)
+    kinds = {below(c) for choices in every_item for c in choices}
+    negative = [s for s in eng.missing_order if any(s in some for some in kinds)]
+    amounts = lambda stats, some: tuple(round(10 * stats.get(s, 0)) for s in some)
+    every = [j for j in eng.all_jewels(ask.tier) if j[1].get("Drawback", 0) <= ask.drawback]
+    usual = {id(j) for j in prune(every, lambda j: has(j[1]), lambda j: score(j[1]))}
+    useful = usual | {id(j) for some in kinds if some for j in prune(every, lambda j: (has(j[1]), amounts(j[1], some)), lambda j: score(j[1]))}
+    jewels = [(*j, np.round(vector(j[1])), id(j) in usual) for j in every if id(j) in useful]
+    reach = {(s, 0): {0} for s in negative}                     # how much of a stat so many jewels can bring
 
-    def enchants_at(level):
-        if level not in enchants:
-            every = [(None, {})] + [(e, eng.enchant_stats(e, level)) for e in eng.enchants]
-            enchants[level] = prune(every, lambda e: (bool(e[0]) and e[0]["name"] == "Virtuous", has(e[1])),
-                                    lambda e: score(e[1]))
-        return enchants[level]
-    for choices in item_choices(eng, ask, any_level, score):
+    def reachable(stat, lack, sockets):
+        if (stat, sockets) not in reach:
+            reachable(stat, 0, sockets - 1)
+            reach[stat, sockets] = {x + round(10 * j[1].get(stat, 0)) for x in reach[stat, sockets - 1] for j in jewels} | reach[stat, sockets - 1]
+        return abs(lack - round(lack)) < 1e-6 and round(lack) in reach[stat, sockets]
+
+    def enchants_at(level, exactly=()):
+        if (level, exactly) not in enchants:
+            some = [(None, {})] + [(e, eng.enchant_stats(e, level)) for e in eng.enchants]
+            enchants[level, exactly] = prune(some, lambda e: (bool(e[0]) and e[0]["name"] == "Virtuous", has(e[1]), amounts(e[1], exactly)),
+                                             lambda e: score(e[1]))
+        return enchants[level, exactly]
+    for choices in every_item:
         found = []
         for c in choices:
-            for enchant, extra in enchants_at(0 if c["kind"] == "shield" or not rounding else c["level"]):
-                needs, bars = frozenset(), None                 # stats its jewels must bring / must not bring
+            under = below(c)
+            for enchant, extra in enchants_at(0) if c["kind"] == "shield" or not rounding else enchants_at(c["level"], under):
+                needs, bars, odd, zero = frozenset(), None, None, None      # stats its jewels must bring / must not bring
+                if under and not (enchant and enchant["name"] == "Virtuous"):
+                    # odd: what decides if jewels cancel one of its stats out. zero: the stat they have to cancel, and how much that takes
+                    lacks = {s: -10 * (c["base"][s] + extra.get(s, 0)) for s in under}
+                    before = [s for s in under if (c["fallback"] or eng.missing_order.index(s) < eng.missing_order.index(c["gives"]))
+                              and (not rounding or reachable(s, lacks[s], c["sockets"]))]
+                    if c["zero"]:
+                        lack = lacks[c["gives"]]
+                        if rounding and not reachable(c["gives"], lack, c["sockets"]): continue
+                        zero = c["gives"], round(lack) if rounding else lack
+                        before.append(c["gives"])
+                    if before: odd = c["gives"], c["fallback"], c["zero"], tuple((s, c["base"][s], extra.get(s, 0)) for s in before)
+                elif c["zero"]: continue
                 if c["modifier"] == "Atlantean":
                     missing = [s for s in eng.missing_order if not c["base"].get(s)]
-                    if not c["fallback"]:
+                    if c["zero"]:
+                        missing = [s for s in missing if eng.missing_order.index(s) < eng.missing_order.index(c["gives"])]
+                    elif not c["fallback"]:
                         bars = c["gives"]; missing = missing[:missing.index(bars)]
                     needs = frozenset(s for s in missing if not extra.get(s))
                     if enchant and enchant["name"] == "Virtuous" or bars and extra.get(bars) \
                             or rounding and len(needs) > 4 * c["sockets"]:
                         continue
-                found.append((c, enchant, needs, bars, vector(c["stats"]) + vector(extra), extra))
+                found.append((c, enchant, needs, bars, vector(c["stats"]) + vector(extra), extra, odd, zero))
         if not found:
             continue
         table = np.array([f[4] for f in found])
@@ -645,26 +683,24 @@ def columns(eng, ask, rounding=True):
         rank = np.column_stack([scores(table), [f[0]["sockets"] for f in found]])
         groups = {}
         for i, f in enumerate(found):
-            groups.setdefault((f[2], f[3], None if rounding else f[0]["level"]), []).append(i)
+            groups.setdefault((f[2], f[3], None if rounding else f[0]["level"], f[6]), []).append(i)
         for rows in groups.values():
             for i, ok in zip(rows, undominated(rank[rows])):
                 if ok:
-                    c, enchant, needs, bars, _, extra = found[i]
+                    c, enchant, needs, bars, _, extra, odd, zero = found[i]
                     # What the site adds up per stat: pieces that agree on it have the same float noise
                     edge = [bool(edges[i][k]) and (c["base"].get(s, 0), c["stats"].get(s, 0), extra.get(s, 0)) for k, s in enumerate(STATS)]
                     pieces.append(dict(item=c["item"], kind=c["kind"], level=c["level"], modifier=c["modifier"],
-                                       faction=c["faction"], enchant=enchant, sockets=c["sockets"], needs=needs,
-                                       bars=bars, tenths=table[i], rank=rank[i], edge=edge))
-    jewels = [j for j in eng.all_jewels(ask.tier) if j[1].get("Drawback", 0) <= ask.drawback]
-    jewels = prune(jewels, lambda j: has(j[1]), lambda j: score(j[1]))
+                                       faction=c["faction"], base=c["base"], enchant=enchant, sockets=c["sockets"], needs=needs,
+                                       bars=bars, tenths=table[i], rank=rank[i], edge=edge, odd=odd, zero=zero))
     apart = [] if rounding else [(lv, e, stats, vector(stats)) for lv in sorted({p["level"] for p in pieces if p["kind"] != "shield"})
-                                 for e, stats in enchants_at(lv) if e]
-    return pieces, [(j, stats, np.round(vector(stats))) for j, stats in jewels], apart
+                                 for e, stats in enchants_at(lv, tuple(negative)) if e]
+    return pieces, jewels, apart
 
 
 def picky(piece):
     """An Atlantean piece that only works with the right jewels on it."""
-    return bool(piece["needs"] or piece["bars"])
+    return bool(piece["needs"] or piece["bars"] or piece["odd"])
 
 
 def outclassed(ask, pieces):
@@ -681,7 +717,7 @@ def outclassed(ask, pieces):
             better = set()
             for k in np.flatnonzero((kept[:len(keep)] >= p["rank"]).all(axis=1)):
                 q = keep[k]                                     # the swap must not add a limit, an ability or a need
-                if sub(q) in (None, sub(p)) and (not owner(q["item"]) or owner(q["item"]) == owner(p["item"])) \
+                if not q["odd"] and sub(q) in (None, sub(p)) and (not owner(q["item"]) or owner(q["item"]) == owner(p["item"])) \
                         and not q["item"]["template"] and q["needs"] <= p["needs"] and q["bars"] in (None, p["bars"]):
                     better.add(name(q))
                     if len(better) == enough: break
@@ -698,14 +734,15 @@ def pooled(eng, ask, cols=None, whole=True, rounding=True, seconds=60, tie=None,
     whole=False gives (ceiling, goal lost by forcing each piece in, the same for each jewel).
     tie=N looks for the most EP among builds with goal N instead. top: a ceiling already known."""
     pieces, jewels, enchants = cols or columns(eng, ask, rounding)
-    single = len(jewels)
-    if ask.atlantean: jewels = jewels * 2                       # first the ones on normal pieces, then on picky ones
+    every, usual = jewels, np.array([j[3] for j in jewels], bool)
+    if ask.atlantean: jewels = [j for j in every if j[3]] + every    # first the ones on normal pieces, then on picky ones
+    single = len(jewels) - len(every) if ask.atlantean else len(jewels)
     n_items, n_gems = len(pieces), len(pieces) + len(jewels)
     n = n_gems + len(enchants)
     abilities = sorted({(p["item"]["statType"], owner(p["item"])) for p in pieces if owner(p["item"])})
     w0 = n + len(abilities); width = w0 + 2                     # last two: warding and insanity after their caps
     if not n_items:
-        return None if ask.low or ask.force else (0.0, []) if whole else (0.0, np.zeros(0), np.zeros(single))
+        return None if ask.low or ask.force else (0.0, []) if whole else (0.0, np.zeros(0), np.zeros(len(every)))
     table = np.zeros((width, len(STATS)))
     table[:n] = [p["tenths"] for p in pieces] + [j[2] for j in jewels] + [e[3] for e in enchants]
     slots = 6 if ask.shields else 5
@@ -740,8 +777,8 @@ def pooled(eng, ask, cols=None, whole=True, rounding=True, seconds=60, tie=None,
     for ids in ask.force:
         rule(where(lambda p: p["item"]["shareId"] in ids), 1, np.inf)
     for half in (False, True) if ask.atlantean else (False,):
-        start = n_items + half * single
-        rule({**where(lambda p: p["sockets"] and picky(p) == half, sockets), **{j: 1.0 for j in range(start, start + single)}}, -np.inf, 0)
+        start, end = (n_items + single, n_gems) if half else (n_items, n_items + single)
+        rule({**where(lambda p: p["sockets"] and picky(p) == half, sockets), **{j: 1.0 for j in range(start, end)}}, -np.inf, 0)
     worn = lambda test: where(lambda p: p["kind"] != "shield" and test(p), lambda p: -1.0)
     for level in sorted({e[0] for e in enchants}):              # one enchant per piece
         rule({**worn(lambda p: p["level"] == level), **{n_gems + k: 1.0 for k, e in enumerate(enchants) if e[0] == level}}, -np.inf, 0)
@@ -755,6 +792,11 @@ def pooled(eng, ask, cols=None, whole=True, rounding=True, seconds=60, tie=None,
             rule({**where(lambda p: s in p["needs"]), **{j: -1.0 for j in gems | spells}}, -np.inf, 0)
             rule({**where(lambda p: p["sockets"] and picky(p) and p["bars"] != s, sockets), **{j: 1.0 for j in gems}}, -np.inf, 0)
             if spells: rule({**worn(lambda p: p["bars"] != s), **{j: 1.0 for j in spells}}, -np.inf, 0)
+            zero = lambda p: bool(p["zero"]) and p["zero"][0] == s       # the jewels on these bring exactly that much of it
+            if any(map(zero, pieces)):
+                brings = {j: table[j, STATS.index(s)] for j in gems}; most = max(brings.values(), default=0)
+                rule({**where(zero, lambda p: p["zero"][1]), **{j: -table[j, STATS.index(s)] for j in gems | spells}}, -np.inf, 1e-6)
+                rule({**where(zero, lambda p: -max(p["zero"][1], 0)), **where(lambda p: p["sockets"] and picky(p) and p["bars"] != s and not zero(p), lambda p: -most * p["sockets"]), **brings}, -np.inf, 1e-6)
     ep, ep_per = ep_units(eng)
     for name, value in ask.low.items():
         row, _, down = line(ep if name == "EP" else {name: 1})
@@ -805,7 +847,9 @@ def pooled(eng, ask, cols=None, whole=True, rounding=True, seconds=60, tie=None,
         raise RuntimeError(f"pooled search failed: {ans.message}")
     most, loss = -ans.fun * size, np.maximum(ans.lower.marginals, 0) * size
     if not whole:
-        return most + extra, loss[:n_items], loss[n_items:n_gems].reshape(1 + ask.atlantean, single).min(axis=0)
+        lost = loss[n_gems - len(every):n_gems].copy()
+        if ask.atlantean: lost[usual] = np.minimum(lost[usual], loss[n_items:n_items + single])
+        return most + extra, loss[:n_items], lost
 
     # Whole numbers only. Try the cheapest choices first: if that answer costs less than anything
     # left out would, leaving it out changed nothing. Otherwise let in what could still matter.
@@ -882,15 +926,23 @@ class Noise:
                 ids = tuple(map(id, order))
                 if ids in tried: continue
                 tried.add(ids)
+                if piece["odd"] and self.gives(piece, order) != piece["odd"][0]: continue       # not what this piece stands for
                 got = self.eng.slot_total({**piece, "jewels": [j[0] for j in order]})
                 short = tuple(int(w) - round(10 * got.get(s, 0)) for s, w in zip(STATS, want))
                 out.setdefault(short, order)
             self.seen[key] = out
         return self.seen[key]
 
+    def gives(self, piece, order):
+        total, ench = dict(piece["base"]), piece["enchant"]
+        for j in order:
+            for s, v in j[1].items(): total[s] = total.get(s, 0) + v
+        return self.eng.given(total, self.eng.enchant_stats(ench, piece["level"]) if ench else {})
+
     def best(self, piece, jewels, wanted=None):
         """The jewel order with the wanted shortfall, or else the one that costs the least."""
         out = self.orders(piece, jewels)
+        if not out: return tuple(jewels)
         return out[wanted] if wanted in out else out[min(out, key=lambda short: (np.dot(short, self.sign), short))]
 
 
@@ -917,6 +969,8 @@ def exact(eng, ask, cols, relaxed=None, target=None, ceiling=None, seconds=60, t
         most = sum(sorted((p["sockets"] for p, _ in pool), reverse=True)[:len(group)])
         gems = [(j, m.new_int_var(0, most, ""), m.new_bool_var("")) for j in jewels] if most else []
         for j, k, on in gems: m.add(k <= most * on); m.add(k >= on)
+        strange = [on for j, _, on in gems if not j[3]]         # jewels that are only worth it on an odd piece
+        if strange: m.add(sum(strange) <= len(strange) * sum(v for p, v in pool if p["odd"]))
         if gems: m.add(sum(k for _, k, _ in gems) <= sum(p["sockets"] * v for p, v in pool))
         if split: m.add_at_most_one(v for _, v in pool)
         for s in eng.missing_order if ask.atlantean else ():    # Atlantean gives the first stat missing
@@ -925,6 +979,12 @@ def exact(eng, ask, cols, relaxed=None, target=None, ceiling=None, seconds=60, t
             if needy: m.add(sum(needy) <= sum(k for k, _ in brings))
             if barred and brings:                               # its jewels all go on other pieces
                 m.add(sum(k for k, _ in brings) <= sum(p["sockets"] * v for p, v in pool if p["bars"] != s))
+            zero = [(p["zero"][1], v) for p, v in pool if p["zero"] and p["zero"][0] == s]
+            if zero:                                            # these take exactly so much of it
+                amount, most_of = sum(int(j[2][STATS.index(s)]) * k for j, k, _ in gems), max((int(j[2][STATS.index(s)]) for j, _, _ in gems), default=0)
+                exactly = sum(x * v for x, v in zero)
+                m.add(amount >= exactly)
+                m.add(amount <= exactly + sum(most_of * p["sockets"] * v for p, v in pool if not (p["zero"] and p["zero"][0] == s) and p["bars"] != s))
         short = {}                                              # shows a tenth less, see Noise
         for k in grown if split else ():
             edge = [v for p, v in pool if p["edge"][k]]
@@ -1021,6 +1081,25 @@ def exact(eng, ask, cols, relaxed=None, target=None, ceiling=None, seconds=60, t
                 m.add_bool_or([~this, *unlike, ~short[k] if claimed[k] else short[k]])
         return added
 
+    def spoil(piece, jewels):
+        """Tells the model that these jewels don't make Atlantean give what this kind of piece stands for."""
+        stats = [STATS.index(s) for s, *_ in piece["odd"][3]]
+        pattern = lambda j: tuple(int(j[2][k]) for k in stats)
+        count = {}
+        for j in jewels: count[pattern(j)] = count.get(pattern(j), 0) + 1
+        count.pop((0,) * len(stats), None)
+        for pool, gems, _ in groups:                            # true for every slot
+            same = [v for p, v in pool if p["odd"] == piece["odd"]]
+            if not same: continue
+            unlike = []
+            for x, n in count.items():
+                here = sum(k for j, k, _ in gems if pattern(j) == x)
+                for test in (here <= n - 1, here >= n + 1):
+                    if isinstance(test, bool) and not test: continue
+                    b = m.new_bool_var(""); unlike.append(b); m.add(test).only_enforce_if(b)
+            others = [on for j, _, on in gems if any(pattern(j)) and pattern(j) not in count]
+            m.add_bool_or([*unlike, *others, ~(this := m.new_bool_var(""))]); m.add(sum(same) == this)
+
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 8
     shuffle, misses = random.Random(1), 0
@@ -1045,11 +1124,20 @@ def exact(eng, ask, cols, relaxed=None, target=None, ceiling=None, seconds=60, t
                 other = m.new_bool_var(""); differs.append(other)
                 m.add(k != solver.value(k)).only_enforce_if(other)
         if split:
+            wrong = {(p["odd"], tuple(sorted(id(j) for j in own))): (p, own) for p, own, _ in slots if p and not noise.orders(p, own)}
+            if wrong:
+                for slot in wrong.values(): spoil(*slot)
+                continue
             build = [p and dress(p, noise.best(p, own, claimed)) for p, own, claimed in slots]
             good, value = works(build)
             if good: return build, value, "found", bound
-            if any([explain(g, *slot) for g, slot in enumerate(slots) if slot[0]]):
+            if any([explain(g, *slot) for g, slot in enumerate(slots) if slot[0] and not slot[0]["odd"]]):
                 continue                                        # the model knows better now
+            if any(p and p["odd"] for p, _, _ in slots):        # only some orders are allowed there, so try them all
+                for orders in itertools.product(*[noise.orders(p, own).values() if p else [None] for p, own, _ in slots]):
+                    build = [p and dress(p, order) for (p, _, _), order in zip(slots, orders)]
+                    good, value = works(build)
+                    if good: return build, value, "found", bound
         else:                                                   # find out which jewels go together
             worn = [p for p, _, _ in slots]
             by_kind = [[p for p in worn if p["kind"] == kind] for kind in dict.fromkeys(kinds)]

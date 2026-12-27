@@ -92,7 +92,7 @@ struct Reference {
                         auto go = [&](auto&& self, size_t from) -> void {
                             add(out, p); if (++made > 400000) throw Too_big{};
                             if (int(p.jewels.size()) == sockets) return;
-                            for (size_t j = real ? from : 0; j < js.size(); j++) { p.jewels.push_back(js[j]); self(self, j); p.jewels.pop_back(); }
+                            for (size_t j = real && mod != eng.atlantean ? from : 0; j < js.size(); j++) { p.jewels.push_back(js[j]); self(self, j); p.jewels.pop_back(); }
                         };
                         go(go, 0);
                     }
@@ -199,6 +199,9 @@ static Problem make(const std::string& blob, uint64_t seed, int fixed_level) {
     Rng r(seed); Problem p;
     static const int levels[] = {175, 175, 175, 175, 150, 100, 73, 40, 20, 5};
     int level = fixed_level ? fixed_level : levels[pick(r, 10)];
+    // One in five has Atlantean items with a negative stat, and gems that can bring it to exactly 0. The site takes it for a missing one then
+    Rng z(seed ^ 0xda942042e4dd58b5ull); static const int with_negative[] = {100, 120, 140, 150, 160, 170, 175};
+    const bool zeros = chance(z, 0.2); if (zeros && !fixed_level) level = with_negative[pick(z, 7)];
     p.eng = std::make_unique<Engine>(blob, level); Engine& eng = *p.eng; Ask& ask = p.ask;
     ask.low.v.clear();
     ask.shields = chance(r, 0.4); ask.class_gear = chance(r, 0.3);
@@ -261,10 +264,40 @@ static Problem make(const std::string& blob, uint64_t seed, int fixed_level) {
         if (chance(r, 0.3)) ask.styles = some(eng.styles.size(), 1);
     }
     if (chance(r, 0.15)) { int id = p.items[size_t(pick(r, int(p.items.size())))]; std::set<int> s; for (int i : p.items) if (eng.items[i].name_id == eng.items[id].name_id) s.insert(i); ask.force.push_back(s); }
+    int zero = -1;                                          // the stat that can be brought to 0
+    if (zeros) {
+        const Engine whole(blob, level); std::vector<int> can_;
+        for (int i = 0; i < int(whole.items.size()); i++) {
+            const Item& it = whole.items[i]; if (it.min_level > level || (it.type != NORMAL && !chance(z, 0.3)) || !it.sockets || std::find(it.valid.begin(), it.valid.end(), whole.atlantean) == it.valid.end()) continue;
+            Bag b = whole.item_stats(it, whole.item_levels(it)[0]); for (int s : whole.missing) if (b.get(s) < 0) { can_.push_back(i); break; }
+        }
+        std::shuffle(can_.begin(), can_.end(), z);
+        if (p.items.size() > 2) p.items.resize(2);
+        std::vector<std::array<int, 3>> triples;
+        for (int n = 0; n < 1 + pick(z, 2) && n < int(can_.size()); n++) {
+            const int i = can_[size_t(n)]; const Item& it = whole.items[i]; Bag b = whole.item_stats(it, whole.item_levels(it)[0]);
+            if (std::find(p.items.begin(), p.items.end(), i) == p.items.end()) p.items.push_back(i);
+            eng.items[i].sockets = std::min(it.sockets, 2); eng.items[i].valid = {eng.atlantean}; if (chance(z, 0.3)) eng.items[i].valid.push_back(it.valid[size_t(pick(z, int(it.valid.size())))]);
+            for (int s : whole.missing) if (b.get(s) < 0) for (int g = 0; g < int(whole.gems.size()); g++) for (int h = g; h < int(whole.gems.size()); h++) for (int t = 0; t < 6; t++) for (int u = 0; u < 6; u++) {
+                const double x = whole.jewel({g, t, h, u}).get(s); if (!(x > 0)) continue;
+                for (int k = 0; k < int(whole.gems.size()); k++) {                       // with a second jewel, so that Atlantean does give this stat
+                    Worn w; w.item = i; w.level = whole.item_levels(it)[0]; w.modifier = whole.atlantean; w.jewels = {{g, t, h, u}, {k, 5, k, 5}};
+                    if (b.get(s) + x + whole.jewel(w.jewels[1]).get(s) == 0 && whole.slot_total(w).get(s) > 0) { triples.push_back({g, h, k}); zero = s; }
+                }
+            }
+            if (it.type != NORMAL) ask.class_gear = true;
+        }
+        ask.ban.clear(); for (size_t i = 0; i < eng.items.size(); i++) if (std::find(p.items.begin(), p.items.end(), int(i)) == p.items.end()) ask.ban.insert(int(i));
+        ask.insanity = std::max(ask.insanity, 1 + pick(z, 3)); ask.magics.reset(); ask.styles.reset();
+        if (!triples.empty()) { auto some = triples[size_t(pick(z, int(triples.size())))]; std::set<int> few(some.begin(), some.end()); eng.gems.clear(); for (int g : few) eng.gems.push_back(whole.gems[size_t(g)]); }
+        if (!maxima) ask.tier = 5;
+        if (eng.enchants.size() > 1) eng.enchants.resize(1);
+    }
     static const int goals[] = {POW, POW, DEF, DEX, SIZ, RNG, HAS, EP, EP, REG, RES, PIE};
     ask.goal = {{goals[pick(r, 12)], {1, 1}}};
     if (piles && chance(q, 0.6)) ask.goal = {{EP, {1, 1}}};
     if (chance(r, 0.3)) { int s = goals[pick(r, 12)]; if (s != ask.goal[0].first) ask.goal.push_back({s, {chance(r, maxima ? 0.4 : 0) ? -1 - pick(r, 3) : 1 + pick(r, 20), i64(1) << pick(r, 4)}}); }
+    if (zero >= 0 && chance(z, 0.5)) { ask.goal[0] = {zero, {1, 1}}; if (ask.goal.size() > 1 && ask.goal[1].first == zero) ask.goal.pop_back(); }
     return p;
 }
 
