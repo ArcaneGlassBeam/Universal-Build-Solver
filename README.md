@@ -93,7 +93,7 @@ Trying every build is out of the question. In the default search there are about
 
 1. **Ceiling.** Put a price on every rule, and the best build splits into independent choices: the best chest, the best legs, the best accessories, the best jewels. For any prices, the total is a ceiling on the goal. A small linear program finds the prices with the lowest ceiling.
 2. **Sieve.** At those prices, every piece has a known cost. Pieces that would push the ceiling below the target cannot be in the answer, and neither can pieces that are never better than others.
-3. **Branch.** Fix the chest, find new prices, sieve again, then do the same for legs, shield and accessories. Accessories are compared at 16 sets of prices, 16 pieces at a time. One set of prices that rules a choice out is enough.
+3. **Branch.** Fix the chest, find new prices, sieve again, then do the same for legs, shield and accessories. Accessories are compared at 16 sets of prices, up to 512 pieces at a time. One set of prices that rules a choice out is enough.
 4. **Jewels.** For each set of pieces that is left, count which jewels could meet the rules, then place them slot by slot with the site's own rounding.
 5. **Hunt.** If that takes longer than a quarter of a second, half the threads start looking for good builds by simulated annealing. That proves nothing, but it gives an answer within seconds and the proof something to beat.
 
@@ -101,19 +101,19 @@ The rest of this section describes each step in detail. Links on function names 
 
 ### The model
 
-**Units.** The site shows stats with one decimal, so every displayed stat is a whole number of tenths. The weights of the goal are brought to a common denominator, after which the goal of every build is a whole number as well ([`goal_units`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L81-L88)). Goals are compared exactly, and a better build is better by at least one unit.
+**Units.** The site shows stats with one decimal, so every displayed stat is a whole number of tenths. The weights of the goal are brought to a common denominator, after which the goal of every build is a whole number as well ([`goal_units`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L81-L88)). Goals are compared exactly, and a better build is better by at least one unit.
 
-**Rules.** Each rule has the form $r_i(x) \ge b_i$, where $r_i$ is linear in the displayed stats of the build $x$. A maximum is a rule with the signs reversed. Limits on EP, drawback and insanity take the same form ([`prepare`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L452-L487)).
+**Rules.** Each rule has the form $r_i(x) \ge b_i$, where $r_i$ is linear in the displayed stats of the build $x$. A maximum is a rule with the signs reversed. Limits on EP, drawback and insanity take the same form ([`prepare`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L534-L570)).
 
-**Pieces.** A piece is an item together with its level, modifier and enchant. The default search has 582,274 of them, and the long example has 2,030,865. Each piece is stored as a vector: what it adds to the goal, what it adds to each rule, and its number of sockets ([`vector_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L692-L699)). Jewels are vectors of the same kind. Stats grow with the level, so lower levels are dropped at the start unless some rule rewards less of a stat or the item lowers one ([`make_variants`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L549-L606)). That leaves 87,495 pieces in the default search and about 890,000 in the long example, where every outcome of Atlantean counts separately (see below).
+**Pieces.** A piece is an item together with its level, modifier and enchant. The default search has 582,274 of them, and the long example has 2,030,865. Each piece is stored as a vector: what it adds to the goal, what it adds to each rule, and its number of sockets ([`vector_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L862-L869)). Jewels are vectors of the same kind. Stats grow with the level, so lower levels are dropped at the start unless some rule rewards less of a stat or the item lowers one ([`make_variants`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L634-L698)). That leaves 87,495 pieces in the default search and about 890,000 in the long example, where every outcome of Atlantean counts separately (see below).
 
 Not everything in the game adds up linearly. Each exception below is either computed exactly or replaced by something at least as favorable to the build, so that a ceiling in the model is also a ceiling on the site:
 
-- **Rounding.** The site rounds each slot down to 0.1 ([`slot_total` in `engine.hpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/engine.hpp#L338-L359)). Jewel stats are whole tenths, so the loss depends on the piece alone and is taken off [in advance](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L944-L945).
-- **Float noise.** The site adds in floating point, where 11.2 + 11.2 + 11.2 = 33.599999999999994, which is shown as 33.5. Showing a tenth less can only help a build where less is better, as with a maximum. Pieces that sit exactly on a tenth are marked, and the ceiling allows them that tenth ([`noise`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L823-L827)).
-- **Caps.** The site counts warding up to 6 and insanity up to 5. In a ceiling, $\min(x, c)$ is replaced by $x$ where its weight is positive, and by $x \cdot c / X$ where it is negative, $X$ being the largest total possible ([`scale_rows`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L631-L646)). Once all pieces are fixed, the exact value takes its place ([`apply_caps`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L688-L691)).
-- **Atlantean.** This modifier adds the first stat that the piece still lacks after its enchant and jewels, so its effect depends on them. Every outcome is treated as a piece of its own, together with the stats that its enchant or jewels then have to bring. The best jewels for it are found by dynamic programming over subsets of the six stats concerned ([`Fills`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L702-L816)).
-- **Combinations.** At most three accessories, one amulet, one helmet and no item twice: the ceiling respects these limits ([`Top`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L891-L915)). The limit on magics and fighting styles is left out of the ceiling and enforced in the branching ([`compatible`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1269-L1278)).
+- **Rounding.** The site rounds each slot down to 0.1 ([`slot_total` in `engine.hpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/engine.hpp#L338-L359)). Jewel stats are whole tenths, so the loss depends on the piece alone and is taken off [in advance](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1126-L1127).
+- **Float noise.** The site adds in floating point, where 11.2 + 11.2 + 11.2 = 33.599999999999994, which is shown as 33.5. Showing a tenth less can only help a build where less is better, as with a maximum. Pieces that sit exactly on a tenth are marked, and the ceiling allows them that tenth ([`noise`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L993-L997)).
+- **Caps.** The site counts warding up to 6 and insanity up to 5. In a ceiling, $\min(x, c)$ is replaced by $x$ where its weight is positive, and by $x \cdot c / X$ where it is negative, $X$ being the largest total possible ([`scale_rows`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L788-L803)). Once all pieces are fixed, the exact value takes its place ([`apply_caps`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L858-L861)).
+- **Atlantean.** This modifier adds the first stat that the piece still lacks after its enchant and jewels, so its effect depends on them. Every outcome is treated as a piece of its own, together with the stats that its enchant or jewels then have to bring. A negative stat does not count as lacking, unless the enchant and the jewels bring it to exactly 0. Those outcomes are pieces of their own as well, and because only certain amounts fit exactly, weaker jewels stay in play for them ([`find_odd`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L757-L779)). The best jewels are found by dynamic programming over subsets of the six stats concerned ([`Fills`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L872-L986)).
+- **Combinations.** At most three accessories, one amulet, one helmet and no item twice: the ceiling respects these limits ([`Top`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1072-L1096)). The limit on magics and fighting styles is left out of the ceiling and enforced in the branching ([`compatible`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1595-L1604)).
 
 ### Step 1: the ceiling
 
@@ -123,9 +123,11 @@ $$v(p) = g(p) + \sum_i \lambda_i r_i(p) + s(p) \cdot \mu, \qquad (1)$$
 
 where $\mu$ is the worth of the best jewel at the same prices, or 0 if no jewel is worth anything. The sum of the best worths over the slots, minus $\sum_i \lambda_i b_i$, is the ceiling $U(\lambda)$. [The next section](#what-it-does-instead) proves that no build which meets the rules exceeds it.
 
-The prices with the lowest ceiling solve the dual of a linear program, in which a slot may hold a weighted average of pieces. That program has at most 48 rows, namely one per rule, one for the sockets and one per slot or group of slots, but it has a column for every piece. Its columns are therefore generated on demand ([`find_prices`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L833-L888)). A revised simplex method solves the program for the few columns known so far ([`Simplex`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L275-L336)), its dual solution serves as prices, one pass over all pieces finds the best piece in each slot at these prices ([`scan`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L919-L952)), and those pieces enter as new columns. The loop ends when no piece improves the program.
+The prices with the lowest ceiling solve the dual of a linear program, in which a slot may hold a weighted average of pieces. That program has at most 48 rows, namely one per rule, one for the sockets and one per slot or group of slots, but it has a column for every piece. Its columns are therefore generated on demand ([`find_prices`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1004-L1069)). A revised simplex method solves the program for the few columns known so far ([`Simplex`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L297-L359)), its dual solution serves as prices, one pass over all pieces finds the best piece in each slot at these prices ([`scan`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1100-L1134)), and those pieces enter as new columns. The loop ends when no piece improves the program. Columns that earlier cases ended up with are [tried first](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1705-L1714), since neighboring cases differ in one piece only.
 
-After every pass $U(\lambda)$ is [computed from the prices alone](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L866-L868). The linear program only suggests prices, so a numerical error in it can make a ceiling higher than necessary but never too low.
+Many of these programs have several optimal price vectors, and the choice among them matters for the cases that follow. Inside the simplex method every need is therefore [lowered by a millionth](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L307), which selects the prices that are also best for slightly easier rules. The ceiling itself is computed with the true needs.
+
+After every pass $U(\lambda)$ is [computed from the prices alone](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1047-L1049). The linear program only suggests prices, so a numerical error in it can make a ceiling higher than necessary but never too low.
 
 ### Step 2: the sieve
 
@@ -133,9 +135,9 @@ Forcing the piece $p$ into its slot lowers the ceiling by the cost
 
 $$c(p) = \max_q v(q) - v(p), \qquad (2)$$
 
-where $q$ runs over all pieces for that slot. For an accessory, the maximum is taken over sets of three, and $c(p)$ is what the best set loses when it has to contain $p$. (The first sieve uses a lower bound on this, which takes less time and removes slightly fewer pieces.) If $U(\lambda) - c(p)$ is below the target, $p$ is removed ([`shortlist`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1005-L1110)). Jewels are sieved in the same way. In integer programming this step is called reduced-cost fixing.
+where $q$ runs over all pieces for that slot. For an accessory, the maximum is taken over sets of three, and $c(p)$ is what the best set loses when it has to contain $p$. (The first sieve uses a lower bound on this, which takes less time and removes slightly fewer pieces.) If $U(\lambda) - c(p)$ is below the target, $p$ is removed ([`shortlist`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1188-L1322)). Jewels are sieved in the same way. In integer programming this step is called reduced-cost fixing.
 
-What remains is thinned by dominance ([`thin_pieces`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1147-L1200), [`covers`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1114-L1126)). A piece goes if another one matches or beats it in the goal, in every rule and in sockets, provided that the swap [cannot violate a limit](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1167-L1169) on amulets, helmets, magics or styles. An accessory goes only if three others with different names do so. Pieces are examined [in order of worth](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1154) and compared only with pieces that stay, so two equal pieces cannot eliminate each other. With more than 12,000 pieces, only those of the same item are compared, because more would take longer than it saves.
+What remains is thinned by dominance ([`thin_pieces`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1453-L1507), [`covers`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1420-L1432)). A piece goes if another one matches or beats it in the goal, in every rule and in sockets, provided that the swap [cannot violate a limit](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1474-L1476) on amulets, helmets, magics or styles. An accessory goes only if three others with different names do so. Pieces are examined [in order of worth](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1460) and compared only with pieces that stay, so two equal pieces cannot eliminate each other. With more than 12,000 pieces, only those of the same item are compared, because more would take longer than it saves.
 
 | Pieces left | All | Target = ceiling | Target = one step above the answer |
 |---|---|---|---|
@@ -146,42 +148,44 @@ The table also shows why the long example is hard. Its answer lies 11.7 Power be
 
 ### Step 3: branching
 
-A node of the search tree is a build with some slots decided. For the other slots, step 1 is repeated with the needs reduced by what the decided pieces bring ([`node_bound`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1299-L1366)). The node is closed if its ceiling is below the target. Otherwise the pieces are sieved again, the slot with the fewest pieces left is split, and each piece becomes a child, the cheapest first ([`process`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1368-L1442)). Costs in different slots add up, so a child inherits only the pieces whose cost [fits in what its parent has left](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1427-L1428). The stored prices described next remove some children before they are examined ([`sift`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1523-L1545)). Each thread works depth first, and hands children to a shared queue when another thread is idle.
+A node of the search tree is a build with some slots decided. For the other slots, step 1 is repeated with the needs reduced by what the decided pieces bring ([`node_bound`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1625-L1728)). The node is closed if its ceiling is below the target. Otherwise the pieces are sieved again, the slot with the fewest pieces left is split, and each piece becomes a child, the cheapest first ([`process`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1730-L1811)). Costs in different slots add up, so a child inherits only the pieces whose cost [fits in what its parent has left](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1795-L1796). The stored prices described next remove some children before they are examined ([`sift`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1920-L1942)). Each thread works depth first, and hands children to a shared queue when another thread is idle.
 
-The accessories come last. They are not worth a linear program each, because any prices give a valid ceiling and good ones are already at hand. The solver keeps 16 price vectors, called lanes ([`Lanes`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1484-L1494)): the prices of the current node, and 15 older ones. When new prices come in, they replace the lane that has not ruled anything out for the longest time ([`set_lane`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1495-L1507)). A set of accessories is ruled out as soon as its worth is too low in one lane ([`accessories`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1569-L1700)).
+Two pieces of a build can exchange their enchants, or their modifiers and factions, or both. Where the exchanged pair is at least as good as the original one in the goal, in every rule and in sockets, with every set of jewels and with the rounding of both slots, the original pair is left out ([`drop_outdone`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1361-L1388), [`replaces`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1398-L1416)). As soon as a piece is fixed, this removes its inferior partners from the other slots. On the long example it saves about a quarter of the work.
 
-Most of this work is finding a third accessory for a given pair ([`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1637-L1658)). Worths are stored as 32-bit floats, 16 pieces to a vector, and sorted by the first lane. Conversion to 32 bits rounds the worths up and the thresholds down ([`floats_above` and `floats_below`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L222-L235)), so this test never rejects a piece that the exact one would keep. Pieces that pass are tested again in double precision ([`passes`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1546-L1550)).
+The accessories come last. They are not worth a linear program each, because any prices give a valid ceiling and good ones are already at hand. The solver keeps 16 price vectors, called lanes ([`Lanes`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1881-L1891)): the prices of the current node, and 15 older ones. When new prices come in, they replace the lane that has not ruled anything out for the longest time ([`set_lane`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1892-L1906)). A set of accessories is ruled out as soon as its worth is too low in one lane ([`accessories`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1966-L2140)).
+
+Most of this work is finding a last accessory for the ones already chosen ([`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2059-L2092)). In every lane, 64 thresholds divide the range of worths, and for each threshold a bitmap marks the accessories that reach it ([`row_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2035-L2047)). What the build still lacks in a lane is rounded down to the next threshold. The accessories that reach it in all 16 lanes are the bitwise AND of 16 bitmaps, computed for 512 accessories at a time, with the lanes that rule out the most first. Only the accessories left after that are compared by number, in 32-bit floats. Conversion to 32 bits rounds the worths up and the thresholds down ([`float_above` and `floats_below`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L251-L258)), so neither test ever rejects a piece that the exact one would keep. Pieces that pass are tested again in double precision ([`passes`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1943-L1947)).
 
 ### Step 4: the jewels
 
-With all pieces fixed, only the jewels are open ([`leaf`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1723-L1772)). A set of pieces is skipped if an earlier set with the same totals has already failed ([`sum_up`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1206-L1231)). For the others, the jewels are first counted and only then placed.
+With all pieces fixed, only the jewels are open ([`leaf`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2164-L2219)). A set of pieces is skipped if an earlier set with the same totals has already failed ([`sum_up`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1513-L1539)). For the others, the jewels are first counted and only then placed.
 
-**Counting.** A fused jewel consists of two halves, and apart from rounding each half adds the same whatever it is fused with. For $S$ sockets the solver therefore goes through multisets of $2S$ halves, of which there are few kinds: 14 in the long example ([`make_halves`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1830-L1856)). The search is depth-first. It turns back when a lane or a single rule can no longer be satisfied ([`count_once`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1905-L2046)). Complete multisets are then paired up into real jewels, with the loss from rounding ([`pair_up`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1947-L1975)).
+**Counting.** A fused jewel consists of two halves, and apart from rounding each half adds the same whatever it is fused with. For $S$ sockets the solver therefore goes through multisets of $2S$ halves, of which there are few kinds: 14 in the long example ([`make_halves`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2274-L2300)). The search is depth-first. It turns back when a lane or a single rule can no longer be satisfied ([`count_once`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2349-L2490)). Complete multisets are then paired up into real jewels, with the loss from rounding ([`pair_up`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2391-L2419)).
 
-**Steps.** Jewels cannot supply arbitrary amounts. The totals they can add to a rule form a discrete set, up to scaling a numerical semigroup ([table](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1058-L1066)). If a rule still lacks $d$, the jewels bring at least the smallest attainable $d' \ge d$. The excess is of no use, and the ceiling drops by $\lambda_i (d' - d)$ ([`waste_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1711-L1717)).
+**Steps.** Jewels cannot supply arbitrary amounts. The totals they can add to a rule form a discrete set, up to scaling a numerical semigroup ([table](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1243-L1251)). If a rule still lacks $d$, the jewels bring at least the smallest attainable $d' \ge d$. The excess is of no use, and the ceiling drops by $\lambda_i (d' - d)$ ([`waste_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2152-L2158)).
 
-**Placing.** The surviving counts are distributed over the slots. Each slot is evaluated with the site's own arithmetic, in every order of its jewels that shows something different ([`ways_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2098-L2173), [`fill_from_list`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2191-L2257)). A completed build is scored once more by the full engine and checked against all rules before it is accepted ([`finish`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2329-L2349)). If counting takes too many steps, the set [counts as possible](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1877) and the placing decides.
+**Placing.** The surviving counts are distributed over the slots ([`fill_slots`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2633-L2643)). Each slot is evaluated with the site's own arithmetic, in every order of its jewels that shows something different ([`ways_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2542-L2626), [`fill_from_list`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2646-L2712)). A completed build is scored once more by the full engine and checked against all rules before it is accepted ([`finish`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2789-L2809)). If counting takes too many steps, the set [counts as possible](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2321) and the placing decides.
 
 ### Step 5: the hunt
 
-When the rules are tight, builds that meet them are rare, and the descent from the ceiling takes long to reach the first one. After 0.25 seconds half the threads therefore switch to simulated annealing ([`Hunt`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2470-L2532), [`anneal`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2374-L2432)). A state is a complete set of pieces. Its score is how far its lowest ceiling over the 16 lanes lies above the target, after the deduction for jewel steps. A move swaps one piece, a worse state is accepted with probability $\exp(\Delta / t)$, and the temperature $t$ falls from 0.3 to 0.03 over 300,000 moves, in units of one jewel. Every new state with a positive score goes to step 4, with a limit on the number of attempts. Once no better build has turned up for a while, all but one of these threads return to the proof. A build found this way raises the target of the proof and has no other influence on it.
+When the rules are tight, builds that meet them are rare, and the descent from the ceiling takes long to reach the first one. After 0.25 seconds half the threads therefore switch to simulated annealing ([`Hunt`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2932-L2994), [`anneal`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2834-L2892)). A state is a complete set of pieces. Its score is how far its lowest ceiling over the 16 lanes lies above the target, after the deduction for jewel steps. A move swaps one piece, a worse state is accepted with probability $\exp(\Delta / t)$, and the temperature $t$ falls from 0.3 to 0.03 over 300,000 moves, in units of one jewel. Every new state with a positive score goes to step 4, with a limit on the number of attempts. Once no better build has turned up for a while, these threads return to the proof. A build found this way raises the target of the proof and has no other influence on it.
 
 ### The outer loop
 
-The target starts at the ceiling and drops, in growing steps, until some build reaches it ([`solve`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2534-L2552)). A round that finds nothing at the target $T$ lowers the ceiling to $T - 1$. A build with goal $v$ raises the target to $v + 1$ for all threads [at once](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2346), so the round that finds a build ends only when nothing better is left. A second search then looks for the most EP among the builds that tie ([`best_build`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2561-L2585)).
+The target starts at the ceiling and drops, in growing steps, until some build reaches it ([`solve`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2996-L3014)). A round that finds nothing at the target $T$ lowers the ceiling to $T - 1$. A build with goal $v$ raises the target to $v + 1$ for all threads [at once](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2806), so the round that finds a build ends only when nothing better is left. A second search then looks for the most EP among the builds that tie ([`best_build`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L3023-L3049)).
 
 ### Where to find it in the code
 
 | Step | C++: `search.hpp` | Python: `ao_bounty_solver.py` |
 |---|---|---|
-| Model | [`goal_units`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L81-L88), [`prepare`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L452-L487), [`make_variants`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L549-L606) | [`goal_units`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L501-L507), [`columns`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L600-L660) |
-| Ceiling | [`find_prices`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L833-L888), [`Simplex`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L275-L336), [`scan`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L919-L952) | [`pooled`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L694-L832), with [HiGHS](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L798-L799) for the prices and [SCIP](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L835-L852) for whole numbers |
-| Sieve | [`shortlist`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1005-L1110), [`thin_pieces`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1147-L1200) | [reduced costs](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L804), [shortlist](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L905-L907), [`outclassed`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L668-L690) |
-| Branching | [`process`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1368-L1442), [`accessories`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1569-L1700) | [`exact`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L895-L1076), a model for the CP-SAT solver |
-| Jewels and rounding | [`count_once`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1905-L2046), [`ways_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2098-L2173) | [`exact`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L895-L1076), [`Noise`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L864-L892) |
-| Hunt | [`anneal`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2374-L2432) | none |
-| Outer loop | [`solve`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L2534-L2552) | [`best_build`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L1126-L1196) |
-| Final check | [`check`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L126-L158) | [`check`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L1097-L1115) |
+| Model | [`goal_units`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L81-L88), [`prepare`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L534-L570), [`make_variants`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L634-L698) | [`goal_units`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L507-L513), [`columns`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L607-L698) |
+| Ceiling | [`find_prices`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1004-L1069), [`Simplex`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L297-L359), [`scan`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1100-L1134) | [`pooled`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L732-L878), with [HiGHS](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L842-L843) for the prices and [SCIP](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L881-L898) for whole numbers |
+| Sieve | [`shortlist`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1188-L1322), [`thin_pieces`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1453-L1507) | [reduced costs](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L848), [shortlist](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L959-L961), [`outclassed`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L706-L728) |
+| Branching | [`process`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1730-L1811), [`accessories`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1966-L2140) | [`exact`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L949-L1166), a model for the CP-SAT solver |
+| Jewels and rounding | [`count_once`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2349-L2490), [`ways_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2542-L2626) | [`exact`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L949-L1166), [`Noise`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L910-L946) |
+| Hunt | [`anneal`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2834-L2892) | none |
+| Outer loop | [`solve`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2996-L3014) | [`best_build`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L1217-L1296) |
+| Final check | [`check`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L126-L158) | [`check`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L1187-L1205) |
 
 ## What "proof" means here
 
@@ -200,7 +204,7 @@ The naive approach to this combinatorics problem would simply be a proof by exha
 | Default search | $2.6 \times 10^{81}$ | $1.2 \times 10^{51}$ |
 | The long example above | $2.6 \times 10^{85}$ | $1.3 \times 10^{55}$ |
 
-The observable universe has roughly $10^{80}$ atoms. At a billion builds a second, the default search would take $8 \times 10^{64}$ years, and the universe is $1.4 \times 10^{10}$ years old. Even the smallest number in the table takes $4 \times 10^{34}$ years. ([`tests/count.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/tests/count.cpp#L15-L52) does the counting, and a separate count in Python agrees. For the long example it ignores that some class gear cannot be worn together, so that count is slightly too high.)
+The observable universe has roughly $10^{80}$ atoms. At a billion builds a second, the default search would take $8 \times 10^{64}$ years, and the universe is $1.4 \times 10^{10}$ years old. Even the smallest number in the table takes $4 \times 10^{34}$ years. ([`tests/count.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/count.cpp#L15-L52) does the counting, and a separate count in Python agrees. For the long example it ignores that some class gear cannot be worn together, so that count is slightly too high.)
 
 ### What it does instead
 
@@ -225,20 +229,20 @@ The player can wear one amulet, so a build is worth at most 81.81 + 69.41 + 70.6
 
 **The sieve.** If a build must contain the piece $p$, replace the maximum for its slot by $v(p)$. The ceiling drops by exactly the cost $c(p)$ from equation (2). If it drops below the target, no build with $p$ reaches the target, and $p$ is out for good. At the prices above and a target of 101.3, that leaves 120 of the 582,274 pieces.
 
-**Exchange.** If $p$ is at least as good as $q$ in the goal, in every rule and in sockets, then swapping $q$ for $p$ never makes a build worse, so $q$ can go. For accessories it takes three such pieces, since two of them may be in the build already.
+**Exchange.** If $p$ is at least as good as $q$ in the goal, in every rule and in sockets, then swapping $q$ for $p$ never makes a build worse, so $q$ can go. For accessories it takes three such pieces, since two of them may be in the build already. The same argument applies to a pair of pieces that exchange enchants or modifiers. An exchange is made only if it raises a [fixed rank](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L512) of the two pieces. A build can therefore not return to an earlier state, and since there are finitely many builds, a sequence of exchanges ends at a build that is at least as good and has no such pair.
 
 **The cases.** What is left is split by the piece in one slot. Every case gets its own prices, its own ceiling and its own sieve, and is split again by the next slot. The cases cover everything, because each build has exactly one chest piece or none, and so on. A case is closed when its ceiling is below the target. Where all pieces are fixed, only the jewels are open, and those few combinations are gone through directly, with the same kind of ceiling cutting the search short.
 
-So this is exhaustion after all, but over about 290,000 cases for the long example instead of $10^{85}$ builds. Every one of them has prices of its own, and many end in a quick run through the last accessories at the prices in the lanes. The proof of the four color theorem has the same shape: general arguments reduce the claim to finitely many cases, and a computer checks those.
+So this is exhaustion after all, but over about 220,000 cases for the long example instead of $10^{85}$ builds. Every one of them has prices of its own, and many end in a quick run through the last accessories at the prices in the lanes. The proof of the four color theorem has the same shape: general arguments reduce the claim to finitely many cases, and a computer checks those.
 
 ### What it rests on
 
-- **The site's numbers.** The claim is about the site's data and formulas. If the game behaves differently, the proof says nothing about the game. One such difference is known. The data gives the shields of level 100 a jewel socket, although jewels in shields and weapons only change a color in the game. The solver followed the data until a socketed shield was noticed in one of its answers, and it now gives shields no jewels ([`engine.hpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/engine.hpp#L703), [`ao_bounty_solver.py`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/python/ao_bounty_solver.py#L177)).
-- **Rounding.** The site rounds each item's stats down to 0.1. The solver applies the same rounding to every piece, and where less is better, such as with a maximum, the ceiling allows for the further 0.1 that float noise can take off. The solver itself calculates in double precision. Goals are whole numbers, and a case is closed only if its ceiling is at least a thousandth of a unit below the target ([`slip`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L657), [`bar_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1566)). The rounding error of a ceiling, which is a sum of a few dozen products, is smaller by many orders of magnitude. This is an error margin, not formal interval arithmetic.
-- **A fingerprint.** Sets of pieces with equal totals are recognized by a random linear combination of the totals modulo $2^{128}$ ([`sum_up`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1206-L1231)). Two different totals could in principle share one. For a million sets, and with the generator's output taken as random, the probability of that is below $10^{-14}$.
-- **The program.** It prints no certificate, and no proof assistant has checked it, so the code, the compiler and the processor have to be trusted. The reasons to trust them are in the tests: on thousands of small random problems, where plain exhaustion is possible, both give the same answer. On the full item list, so does Gambit's Iteration, which uses other solvers. That matters, because the brute-force test has caught versions that said "proven" and were wrong.
+- **The site's numbers.** The claim is about the site's data and formulas. If the game behaves differently, the proof says nothing about the game. One such difference is known. The data gives the shields of level 100 a jewel socket, although jewels in shields and weapons only change a color in the game. The solver followed the data until a socketed shield was noticed in one of its answers, and it now gives shields no jewels ([`engine.hpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/engine.hpp#L704), [`ao_bounty_solver.py`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/python/ao_bounty_solver.py#L177)).
+- **Rounding.** The site rounds each item's stats down to 0.1. The solver applies the same rounding to every piece, and where less is better, such as with a maximum, the ceiling allows for the further 0.1 that float noise can take off. The solver itself calculates in double precision. Goals are whole numbers, and a case is closed only if its ceiling is at least a thousandth of a unit below the target ([`slip`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L814), [`bar_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1963)). The rounding error of a ceiling, a sum of fewer than 128 products, grows with the prices. Where a bound on it exceeds half of that margin, the excess is added to the ceiling ([`noise_at`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L456-L461)). This is an error analysis by hand, not formal interval arithmetic.
+- **A fingerprint.** Sets of pieces with equal totals are recognized by a random linear combination of the totals modulo $2^{128}$ ([`sum_up`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1513-L1539)). Two different totals could in principle share one. For a million sets, and with the generator's output taken as random, the probability of that is below $10^{-14}$.
+- **The program.** It prints no certificate, and no proof assistant has checked it, so the code, the compiler and the processor have to be trusted. The reasons to trust them are in the tests: on thousands of small random problems, where plain exhaustion is possible, both give the same answer. On the full item list, so does Gambit's Iteration, which uses other solvers. That matters, because the brute-force test has caught versions that said "proven" and were wrong, among them [published ones](#checks).
 
-In a mathematician's terms: the lemmas above are proved, and the case analysis is computer-assisted and unverified. If the time runs out before every case is closed, or if a single slot has more than a million candidate fillings ([`MOST_WAYS`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1786)), the solver says "best found, not proven" and prints the ceiling it has so far.
+In a mathematician's terms: the lemmas above are proved, and the case analysis is computer-assisted and unverified. If the time runs out before every case is closed, or if a single slot has more than a million candidate fillings ([`most_ways`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L407)), the solver says "best found, not proven" and prints the ceiling it has so far.
 
 ## Versions
 
@@ -247,7 +251,7 @@ In a mathematician's terms: the lemmas above are proved, and the case analysis i
 | First Contact Iteration | Python, not universal: one bounty, the most Power under four rules. In `python/` | cannot do most of them; 17 s for the first | cannot do it |
 | Gambit's Iteration | Python: any goal and any rules. In `python/` | 44 min | 12 min: 63.6 Power, no proof |
 | Glass' Iteration | C++: a rewrite with its own search instead of general solvers | 2.3 s | 1 min 43 s |
-| Glass' Segmented Iteration | C++, checked against the compiler's assembly: the current version | 1.9 s | about 40 s |
+| Glass' Segmented Iteration | C++, checked against the compiler's assembly: the current version | 1.8 s | about 16 s |
 
 **First Contact Iteration.** It handed the whole problem to general solvers: HiGHS for the ceiling and for the shortlist of pieces, CP-SAT for the build. The target started at the ceiling and dropped until CP-SAT found a build that reached it. That was enough to prove a best build for one bounty in 17 seconds. [`python/first_contact.py`](python/first_contact.py) contains the original code, with only a note and the file name in its description changed. It predates the correction for shields, so its ceiling for "shields allowed", 150.02 Power instead of 142.16, still counts a jewel socket in the shield.
 
@@ -255,34 +259,34 @@ In a mathematician's terms: the lemmas above are proved, and the case analysis i
 
 **Glass' Iteration.** Nearly all of Python's time went to the general solvers, so a plain translation would have gained little. This version has its own search, the one described above, which knows what a build looks like.
 
-**Glass' Segmented Iteration.** No new ideas about builds, only about processors. The next section has the details.
+**Glass' Segmented Iteration.** The first session on it brought no new ideas about builds, only about processors, and took the long example from 1 min 43 s to about 40 s. The [second session](#second-session) changed the search as well.
 
-Times are for the laptop above, with nothing else running. The long example takes 39 to 45 seconds, depending on how warm the laptop is. Python stops searching after 10 minutes unless told otherwise. The answers are those under the corrected [rule for shields](#what-it-rests-on), and the C++ versions, the long example and all searches with `--shields` were timed after that correction.
+Times are for the laptop above, with nothing else running. The long example takes 12 to 17 seconds, depending on how warm the laptop is. Python stops searching after 10 minutes unless told otherwise. The answers are those under the corrected [rule for shields](#what-it-rests-on), and the C++ versions, the long example and all searches with `--shields` were timed after that correction.
 
 | Search | Gambit's Iteration (Python) | Glass' Segmented Iteration (C++) |
 |---|---|---|
-| (no options) | 28 s | 63 ms |
-| `--warded` | 20 s | 43 ms |
-| `--insanity 1` | 406 s | 123 ms |
-| `--class-gear` | 42 s | 104 ms |
-| `--shields` | 36 s | 67 ms |
-| `--drawback` | 115 s | 94 ms |
-| `--goal EP` | 12 s | 17 ms |
-| `--goal EP --max Dexterity=150 Size=150 Range=150 Haste=150 Resistance=150 Regeneration=150 Pierce=150` | 99 s | 511 ms |
-| `--goal Defense --min Power=100 Haste=100` | 14 s | 22 ms |
+| (no options) | 28 s | 50 ms |
+| `--warded` | 20 s | 51 ms |
+| `--insanity 1` | 406 s | 100 ms |
+| `--class-gear` | 42 s | 87 ms |
+| `--shields` | 36 s | 62 ms |
+| `--drawback` | 115 s | 99 ms |
+| `--goal EP` | 12 s | 16 ms |
+| `--goal EP --max Dexterity=150 Size=150 Range=150 Haste=150 Resistance=150 Regeneration=150 Pierce=150` | 99 s | 554 ms |
+| `--goal Defense --min Power=100 Haste=100` | 14 s | 25 ms |
 | `--goal Power` | 11 s | 10 ms |
 | `--level 100` | 10 s | 9 ms |
 | `--goal Power=2 Defense=0.1` | 11 s | 10 ms |
-| `--bounty --max Size=250` | 72 s | 177 ms |
-| `--tier Grand` | 21 s | 54 ms |
-| `--curve` | 115 s | 182 ms |
-| `--insanity 3` | 125 s | 77 ms |
-| `--insanity 5` | 614 s, no proof | 86 ms |
-| `--shields --class-gear --drawback --insanity 5` | 602 s, no build found | 103 ms |
-| `--shields --class-gear --drawback --warded` | 281 s | 133 ms |
-| **All 19** | **44 min** | **1.9 s** |
+| `--bounty --max Size=250` | 72 s | 172 ms |
+| `--tier Grand` | 21 s | 46 ms |
+| `--curve` | 115 s | 95 ms |
+| `--insanity 3` | 125 s | 80 ms |
+| `--insanity 5` | 614 s, no proof | 90 ms |
+| `--shields --class-gear --drawback --insanity 5` | 602 s, no build found | 109 ms |
+| `--shields --class-gear --drawback --warded` | 281 s | 116 ms |
+| **All 19** | **44 min** | **1.8 s** |
 
-## Optimization session
+## Optimization sessions
 
 Gambit's Iteration had gotten all builds correct, but took an extremely long time to search for builds that had lots of parameters, such as aledeph's bounty above. The goal then was to make the solver as fast as possible, up to and including assembly.
 
@@ -294,7 +298,7 @@ The gain comes from structure that a general solver has no way to know. The prog
 
 ### Finding the time
 
-The current binary has about 139,000 instructions. To see which of them the time goes to, a sampling profiler recorded the program counter after every millisecond of CPU time. The long example gives 136,788 samples:
+This section and the next two describe the first session, and their links lead to the code of that time. The binary then had about 139,000 instructions. To see which of them the time goes to, a sampling profiler recorded the program counter after every millisecond of CPU time. The long example gives 136,788 samples:
 
 | Function | Task | Share of CPU time |
 |---|---|---|
@@ -308,7 +312,7 @@ The current binary has about 139,000 instructions. To see which of them the time
 
 ### Assembly
 
-The samples were then laid over the disassembled binary. The compiler's assembly for [`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1637-L1658), at present the hottest function, is in [`docs/assembly/find.s`](docs/assembly/find.s), with every group of instructions under the C++ line it was made for. [`docs/assembly/listing.py`](docs/assembly/listing.py) produces that file. This is its innermost loop, which goes through the accessories 16 at a time ([C++](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1645-L1647), [assembly](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/docs/assembly/find.s#L100-L120)):
+The samples were then laid over the disassembled binary. The compiler's assembly for [`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1637-L1658), then the hottest function, is in [`docs/assembly/find.s`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/docs/assembly/find.s), with every group of instructions under the C++ line it was made for. [`docs/assembly/listing.py`](docs/assembly/listing.py) produces that file. This is its innermost loop, which goes through the accessories 16 at a time ([C++](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/search.hpp#L1645-L1647), [assembly](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/docs/assembly/find.s#L100-L120)):
 
 ```asm
 .L2:
@@ -371,9 +375,73 @@ The order was the same in all four rounds, and the times of one variant differed
 
 These percentages were measured on the long example before the rule for shields was corrected, except for the first. For the most part, then, the compiler wins. What helped was reading its output and giving it better data to work with.
 
+### Second session
+
+The profile above shows where the time went after the first session: to the last accessory, and to the prices of each case. The second session tried about a dozen further ideas on both, most of them changes to the search and not to its instructions. These were kept:
+
+| Change | Effect |
+|---|---|
+| Small changes, such as a cheap comparison before a sort, and values that are computed once instead of twice | 6.6% less time |
+| Columns of earlier linear programs [tried first](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1705-L1714) | 6.3% less |
+| Bitmaps for the last accessory ([`row_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2035-L2047), [`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2059-L2092)) | 14.1% less |
+| Worths of accessories as 32-bit floats throughout, recomputed only in lanes with new prices ([`lane_row`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1908-L1917)) | 13.0% less |
+| Lanes that rule out the most are tested first | 9.2% less |
+| Mirrored pairs of pieces are left out ([`drop_outdone`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L1361-L1388)) | 23.6% less |
+| Jewels are priced eight at a time, from a table with one row per rule ([`Tall`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L476-L497)) | 8% fewer instructions |
+| A deliberate choice [among equally good prices](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L307) | See below |
+| `-fno-math-errno -fno-trapping-math` | 1.3% fewer instructions |
+| All hunting threads return to the proof, where one used to go on | 3.5% less time on six long searches |
+
+The first six rows give the time of the final round of the long example on eight threads, each compared with the version before it. The others were measured on parts of several long searches.
+
+**Equally good prices.** Late in the session the results stopped making sense: a faster way to price the jewels, which computes the same numbers, made the proof 12% longer. Many of the linear programs have several optimal solutions, and the last bit of a rounding error decided which of them came out. All of them give the same ceiling for the case itself, but they differ in how much they rule out further down. On the most expensive parts of the search, the amount of work varied by a factor of up to two. A comparison of two versions could therefore show a gain or a loss of 10% that had nothing to do with the change. Lowering every need by a millionth inside the simplex method removes the ambiguity. Any factor between $10^{-9}$ and $10^{-2}$ has the same effect, and raising the needs instead makes the proof longer. Together with the table for the jewels, this took the proof of the long example from 312 to 257 billion instructions. It also made versions comparable again.
+
+**The assembly of the new loop.** The compiler's output for the new [`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2059-L2092) is in [`docs/assembly/find.s`](docs/assembly/find.s). Its innermost loop combines the bitmaps of the first eight lanes for 512 accessories:
+
+```asm
+.L12:
+    vmovdqa64 (%rsi,%rax,1),%zmm0       # one bitmap row: 512 accessories, one bit each
+    mov 0x80(%rsp),%rcx
+    vmovdqa64 (%rdi,%rax,1),%zmm1
+    vmovdqa64 (%r8,%rax,1),%zmm4
+    vpternlogq $0x80,(%rcx,%rax,1),%zmm0,%zmm1      # AND of three rows
+    mov 0x40(%rsp),%rcx
+    vmovdqa64 (%r10,%rax,1),%zmm0
+    vpternlogq $0x80,(%rcx,%rax,1),%zmm4,%zmm0      # AND of three more
+    mov 0x130(%rsp),%rcx
+    vpandq (%rcx,%rax,1),%zmm0,%zmm0                # the seventh
+    mov 0x120(%rsp),%rcx
+    vpternlogq $0x80,(%rcx,%rax,1),%zmm0,%zmm1      # the eighth, and both halves together
+    lea 0x1(%rdx),%ecx
+    vptestmq %zmm1,%zmm1,%k0
+    kortestb %k0,%k0
+    jne .L16                            # some accessory is good enough in all eight lanes: on to the other eight
+    mov %ecx,%edx
+    add $0x40,%rax                      # the next 512
+    cmp %ecx,0x11c(%rsp)
+    jne .L12
+```
+
+The C++ code has seven ordinary ANDs. The compiler merged six of them into three `vpternlogq`, which combine three rows each. The [loop of the first session](#assembly) needs 13 instructions to rule out 16 accessories, and this one 20 for 512. What is left to improve by hand are four loads of addresses that did not fit into registers, which matter little next to the loads of the rows. The loop was therefore not rewritten in assembly.
+
+These ideas did not help, or not enough to be kept:
+
+| What | Effect |
+|---|---|
+| Lists of the accessories that can still be worn with the ones chosen | No difference |
+| Remembering which pairs of pieces may be left out | No difference. The test is about as fast as looking up its answer |
+| Testing pairs only after the ceiling of a case is known | No difference |
+| Eight pieces priced at once | 0.9% fewer instructions, no less time |
+| Stopping a linear program once its prices are good enough | 0 to 2% more instructions. It looked 2.5% faster before the choice among equal prices was fixed |
+| Trying the last prices on the next piece before a new linear program | 17 to 155% more instructions: fewer cases, but worse prices for those that stay open |
+| Fewer hunting threads in the search for ties | Half as fast on one search |
+| jemalloc or tcmalloc, separate cache lines for the threads | No difference |
+| Large memory pages | Not tried: only 0.3% of the time goes to page table walks |
+| `-O2` instead of `-O3` | 7 to 8% slower |
+
 ### Checks
 
-A fast wrong answer is worthless, so every version went through brute force on thousands of small random problems ([`tests/fuzz.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/341dcd2f6df7/tests/fuzz.cpp#L19-L180)). That caught two mistakes that no ordinary search had shown. In the first, a rounding slip could let a slightly worse build win a tie on EP. The second was older and worse: the site stops counting warding at 6 and insanity at 5, and the sieve did not, so it could throw out the best build of a set with a lot of warding. The brute-force test now makes plenty of those. The old code gets 39 of about 840 wrong, the current one none.
+A fast wrong answer is worthless, so every version went through brute force on thousands of small random problems ([`tests/fuzz.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/fuzz.cpp#L19-L180)). That caught two mistakes that no ordinary search had shown. In the first, a rounding slip could let a slightly worse build win a tie on EP. The second was older and worse: the site stops counting warding at 6 and insanity at 5, and the sieve did not, so it could throw out the best build of a set with a lot of warding. The brute-force test now makes plenty of those. The old code gets 39 of about 840 wrong, the current one none.
 
 Neither the brute force nor the Python version could have caught the jewels in shields, because all of them read the same data. That mistake was found by a person reading a build. After the correction, 14 of the 19 test searches have a different answer, namely those where shields are allowed or priced, and all checks were repeated. Brute force confirmed 4,581 answers and refuted none. Of 20 random searches on the full item list, Python and C++ agree completely on 14. In the other six Python's result is weaker, with a higher ceiling or no proof within its minute, and none contradicts the C++ version.
 
@@ -391,6 +459,25 @@ The run did reveal two gaps in the output, which are closed. Neither version sai
 
 The tests were repeated after the threads began to share a list, with 14,280 further brute-force answers and none wrong. That round found a mistake in the Python version. Under a maximum on a stat, it could miss the build with the most EP among those with the same goal, without saying so. The goal itself and its proof were not affected. Of 41 searches designed to trigger the mistake, one did, by 63 EP. With the [correction](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/b4084bbdb205/python/ao_bounty_solver.py#L1191-L1195) none does.
 
+The second session tightened these checks and found four mistakes in the C++ version published before it. Three of them could make it call a build proven although a better one exists:
+
+- **A goal that goes up in the meantime.** The ceiling for a set of pieces is rounded for the goal known at that moment, and the ways to fill its slots may waste what the ceiling leaves above that goal. If another thread found a build in between, the allowance was measured from the new goal, although the ceiling still contained the rounding for the old one. Good builds could then be dropped. `--insanity 4 --goal Power --level 160 --min Resistance=74 Range=78 Defense=354 --shields` gave 279.6 Power as proven in 7 of 60 runs, and 280.1 in the others. The allowance is now [measured from the goal that was used for rounding](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2639), and all of 320 runs give 280.1. The brute-force test had missed this because it depends on the timing of the threads. It now repeats every search with a goal that [goes up at the critical moment](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/fuzz.cpp#L414), and with that finds the old mistake within half a minute.
+- **The price of open sockets.** While slots are filled one by one, the solver checks whether the remaining ones can still make up for what is missing. The sockets of Atlantean pieces were priced by the best jewel that ordinary pieces can use. If the pieces are all Atlantean, there may be no such jewel in play, and the price was 0. They now have [a price of their own](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2748-L2749).
+- **Negative stats of Atlantean pieces.** A negative stat counts as missing if the jewels bring it to exactly 0. Neither the C++ nor the Python version knew that. Of 1,424 random searches on the full item list that allow insanity, it changed the answer to four. All four better builds were entered on the site, which gives the same stats. The largest difference was 748.2 instead of 739.2 Dexterity, for `--insanity 4 --goal Dexterity --min Haste=74 Size=186 Regeneration=34 --class-gear --shields`.
+- **Two magics or two styles.** With both named, as in `--magic ice light`, a ceiling under "Drop one rule" could assume gear for a third ability, or the search could end with an error. Proven builds were not affected.
+
+The time limit had a flaw as well. If a better build turned up in the last moment, the older one could be printed. This never concerned a proven answer.
+
+| Check on the corrected version | Result |
+|---|---|
+| Brute force on small random problems, each also with a goal that goes up when a set of pieces gets its jewels | 44,415 answers right, none wrong |
+| The same with a goal that goes up at 12 random moments of each search | 22,637 answers right, none wrong |
+| The same with very low limits, so that the parts for large problems are used ([`TINY`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/fuzz.cpp#L387)) | 3,098 answers right, none wrong |
+| The same without AVX-512 | 3,198 answers right, none wrong |
+| Mirrored pairs that the search leaves out, compared for every set of jewels with the site's arithmetic ([`tests/swaps.cpp`](tests/swaps.cpp)) | 122,551 exchanges, none wrong |
+| Seven mistakes planted on purpose, three in the exchange rule and four in the handling of the limits | All found. Brute force alone found five, the other two only `tests/swaps.cpp` |
+| Random searches on the full item list with the C++ and the Python version | 30 the same, none different. On 10 more Python ran out of time, with no better build than the C++ version |
+
 ## Files
 
 | File | What it is |
@@ -402,7 +489,7 @@ The tests were repeated after the threads began to share a list, with 14,280 fur
 | `python/first_contact.py` | First Contact Iteration, kept for the record. Needs `pip install numpy scipy ortools` |
 | `python/ao_bounty_solver.py` | Gambit's Iteration. Needs `pip install numpy scipy ortools` |
 | `docs/assembly/` | The compiler's assembly for the hottest function, the script that prints it, and the hand-written version it was compared with |
-| `tests/` | See below. `tests/count.cpp` counts the builds for the section on proof |
+| `tests/` | See below. `tests/swaps.cpp` checks the rule for mirrored pairs. `tests/count.cpp` counts the builds for the section on proof |
 
 ## Tests
 
@@ -410,7 +497,7 @@ The tests were repeated after the threads began to share a list, with 14,280 fur
 make test
 ```
 
-This runs the 19 searches in `tests/searches.json` and checks the answers, then compares the search with a separate brute-force one on random small problems for half a minute. An existing data file can be passed with `DATA=FILE`.
+This runs the 19 searches in `tests/searches.json` and checks the answers, then compares the search with a separate brute-force one on random small problems for half a minute, and checks the rule for mirrored pairs for ten seconds. An existing data file can be passed with `DATA=FILE`.
 
 `tests/against_python.py` runs random searches on the full item list with both solvers, and has the Python solver's own rule checker accept every build.
 

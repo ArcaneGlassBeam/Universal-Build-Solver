@@ -1,6 +1,7 @@
 Both loops of `find` in hand-written AVX-512 assembly, for comparison only. The solver does not use it.
 It gives the same answers and saves about 1% on the hardest part of the long example: see "Assembly by hand" in the README.
-Try it with: patch -p1 < docs/assembly/by_hand.patch && make
+It belongs to the loop of the first session, which has been replaced since. Try it with:
+git worktree add ../by-hand 341dcd2f6df7 && cp docs/assembly/by_hand.patch ../by-hand && cd ../by-hand && patch -p1 < by_hand.patch && make
 
 --- a/search.hpp
 +++ b/search.hpp

@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / "search.hpp").read_text().splitlines()
-FIRST = next(k for k, line in enumerate(SOURCE, 1) if "auto find = [&](const double* a, int from) -> int {" in line)
+FIRST = next(k for k, line in enumerate(SOURCE, 1) if "auto find = [&](F16 want, int from) -> int {" in line)
 LAST = next(k for k in range(FIRST, len(SOURCE)) if SOURCE[k - 1] == "        };")
 
 
@@ -36,7 +36,7 @@ def main():
         binary, line = (args.binary, None) if args.binary else build(folder)
         symbols = [x.split(None, 3) for x in run("nm", "-C", "-S", "--defined-only", binary).splitlines()]
         start, size = next((int(x[0], 16), int(x[1], 16)) for x in symbols if len(x) == 4 and "::accessories(" in x[3]
-                           and x[3].rstrip().endswith("{lambda(double const*, int)#1}::operator()(double const*, int) const"))
+                           and x[3].rstrip().endswith("{lambda(float __vector(16), int)#1}::operator()(float __vector(16), int) const"))
         dump = run("objdump", "-d", "-C", "--no-show-raw-insn", f"--start-address={start}", f"--stop-address={start + size}", binary)
         code = [(int(m[1], 16), m[2].strip()) for m in re.finditer(r"^ *([0-9a-f]+):\t(.*)$", dump, re.M)]
         where = run("addr2line", "-a", "-i", "-e", binary, *(hex(a) for a, _ in code))
@@ -51,7 +51,7 @@ def main():
     print(f"# What g++ makes of `find`, the function that looks for the last accessory: search.hpp, lines {FIRST} to {LAST}.")
     print(f"# {len(code)} instructions, {size} bytes. Made by docs/assembly/listing.py. Compiler: {run('g++', '--version').splitlines()[0]}")
     if line: print(f"# {line}")
-    print("# AT&T syntax: the last operand is the destination. zmm: 16 floats or 8 doubles. k0 to k7: one bit per number.")
+    print("# AT&T syntax: the last operand is the destination. zmm: 16 floats, 16 int or 512 bits. k0 to k7: one bit per number.")
     now = None
     for at, text in code:
         if at in name: print(f"{name[at]}:")
