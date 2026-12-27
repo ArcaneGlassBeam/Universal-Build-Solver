@@ -411,6 +411,15 @@ int main(int argc, char** argv) {
                             if (!check(eng, p.ask, a.build).empty()) bad = "breaks a rule: " + check(eng, p.ask, a.build)[0];
                             else if (std::fabs(got - want->first) > 1e-6 || std::fabs(e - want->second) > 1e-6) { std::snprintf(b, sizeof b, "goal %.4f EP %.4f, should be %.4f EP %.4f", got / ref.g.per, e / ref.ep.per, want->first / ref.g.per, want->second / ref.ep.per); bad = b; }
                         }
+                        if (want && !slow && bad.empty()) {                              // the same when the goal goes up in the middle of a set of pieces, as another thread can make it do
+                            const auto end = Clock::now() + std::chrono::seconds(30);
+                            Search::Row same; same.b = i64(std::llround(want->first)); std::copy(ref.g.k, ref.g.k + NS, same.a);
+                            for (int tie = 0; tie < 2 && bad.empty(); tie++) {
+                                const double best = tie ? want->second : want->first;
+                                Search s(eng, p.ask, false, 1, end, tie ? ref.ep : ref.g, tie ? std::vector<Search::Row>{same} : std::vector<Search::Row>{}); s.rival = best; s.solve();
+                                if (s.proven() ? !s.found || std::fabs(s.value - best) > 1e-6 : !tiny && Clock::now() < end) { std::snprintf(b, sizeof b, "with a rival: %s %.1f, should be %.1f", tie ? "EP" : "goal", s.found ? s.value : NAN, best); bad = b; }
+                            }
+                        }
                         if (!want) impossible++;
                         if (p.ask.atlantean()) picky++;
                         if (!p.ask.high.v.empty()) maxi++;

@@ -405,6 +405,7 @@ public:
     static inline size_t first_look = 150;                  // pieces per slot that a linear program looks at first
     static inline int most_listed = 4096;                   // sets of jewels to keep for one set of pieces
     static inline long most_ways = 1000000;                 // to fill one slot. More than this doesn't fit in memory, so then there is no proof
+    double rival = -INF;                                    // for the tests: a goal that seems to turn up elsewhere each time a set of pieces gets its jewels
     static inline long most_steps[2] = {50000, 1000000};    // for one set of pieces: before it gets better prices, and before it uses linear programs instead
     /// Finds the best build. start: one that is already known, to be beaten.
     void solve(const Slots* start = nullptr, double start_value = 0);
@@ -722,13 +723,36 @@ private:
                 for (int t = ask.tier; t >= worst; t--) for (int u = ask.tier; u >= worst; u--) add({a, t, b, u});
         }
         regular = int(jewels.size());
-        if (worst && std::any_of(variants.begin(), variants.end(), [](const Variant& v) { return v.zero >= 0; }))
+        bool odd = false; if (worst) each_negative([&](Variant&, size_t, int, double, double) { odd = true; return false; });
+        if (odd)
             for (int a = 0; a < int(eng.gems.size()); a++) {
                 for (int t = worst - 1; t >= 0; t--) add({a, t, -1, 5});
                 for (int b = a; b < int(eng.gems.size()); b++) for (int t = ask.tier; t >= 0; t--) for (int u = ask.tier; u >= 0; u--) if (t < worst || u < worst) add({a, t, b, u});
             }
     }
 
+    /// Goes through the negative stats of Atlantean pieces that jewels might bring to exactly 0, by enchant: item and enchant together
+    /// must lack whole tenths. look(variant, enchant, stat, what the item has, what the enchant adds): go on?
+    template <class Look> void each_negative(Look look) {
+        std::vector<std::vector<Bag>> extra_(charms.size());                             // what the enchants add, by level
+        int item = -1, level = -1; Bag base; bool negative = false;                      // most variants have the item of the one before
+        for (auto& v : variants) if (!v.plain) {
+            if (v.item != item || v.level != level) {
+                item = v.item; level = v.level; base = eng.item_stats(eng.items[v.item], v.level); negative = false;
+                for (int s : eng.missing) negative |= base.get(s) < 0;
+            }
+            if (!negative) continue;
+            auto& adds = extra_[size_t(v.at)];
+            if (adds.empty()) for (auto& c : charms[v.at]) adds.push_back(c.id >= 0 ? eng.enchant_stats(c.id, v.level) : Bag{});
+            for (int k = v.zero < 0 ? 0 : v.zero; k < (v.zero < 0 ? v.bars < 6 ? int(v.bars) : int(eng.missing.size()) : v.zero + 1); k++) {
+                const int s = eng.missing[size_t(k)]; const double has = base.get(s);
+                if (has < 0) for (size_t e = 0; e < adds.size(); e++) if (!charms[v.at][e].removes) {
+                    const double lack = -10 * (has + adds[e].get(s));
+                    if (lack > -1e-6 && std::fabs(lack - std::round(lack)) < 1e-6 && !look(v, e, s, has, adds[e].get(s))) return;
+                }
+            }
+        }
+    }
     /// Which Atlantean pieces have a negative stat that some jewels bring to exactly 0? With these the site takes the stat for a missing one.
     void find_odd() {
         std::vector<double> one[NS];                        // what a jewel can add to each stat, sorted
@@ -749,15 +773,7 @@ private:
             };
             return at->second = go(go, base, sockets);
         };
-        for (auto& v : variants) if (!v.plain) {
-            const Bag base = eng.item_stats(eng.items[v.item], v.level);
-            for (size_t e = 0; e < charms[v.at].size(); e++) {
-                const Charm& c = charms[v.at][e]; const Bag en = c.id >= 0 ? eng.enchant_stats(c.id, v.level) : Bag{}; bool odd = false;
-                if (!c.removes) for (int k = v.zero < 0 ? 0 : v.zero; k < (v.zero < 0 ? v.bars < 6 ? int(v.bars) : int(eng.missing.size()) : v.zero + 1); k++)
-                    if (const int s = eng.missing[size_t(k)]; base.get(s) < 0) odd |= can(s, base.get(s), en.get(s), v.sockets);
-                v.odd |= u64(odd) << std::min<size_t>(e, 63);
-            }
-        }
+        each_negative([&](Variant& v, size_t e, int s, double has, double add) { v.odd |= u64(can(s, has, add, v.sockets)) << std::min<size_t>(e, 63); return true; });
         std::erase_if(variants, [](const Variant& v) { return v.zero >= 0 && !v.odd; });
         if (std::none_of(variants.begin(), variants.end(), [](const Variant& v) { return v.odd != 0; })) jewels.resize(size_t(regular));
     }
@@ -815,7 +831,9 @@ private:
         }
         masks_used.assign(masks.begin(), masks.end());
         double all_of[NS] = {}, one_of[NS] = {};            // see noise_at
-        for (auto& v : variants) for (int s = 0; s < NS; s++) all_of[s] = std::max(all_of[s], 6 * std::fabs(v.x[s]));
+        V8 up[2] = {}, down[2] = {};
+        for (auto& v : variants) for (int q = 0; q < 2; q++) { const V8 x = load(v.x + 8 * q); up[q] = larger(up[q], x); down[q] = larger(down[q], -x); }
+        for (int s = 0; s < NS; s++) all_of[s] = 6 * std::max(up[s / 8][s % 8], down[s / 8][s % 8]);
         for (auto& c : charms) for (auto& e : c) for (int s = 0; s < NS; s++) one_of[s] = std::max(one_of[s], 6 * std::fabs(e.x[s]));
         for (int s = 0; s < NS; s++) { all_of[s] += one_of[s]; one_of[s] = 0; }
         for (auto& j : jewels) for (int s = 0; s < NS; s++) one_of[s] = std::max(one_of[s], 24 * std::fabs(double(j.x[s])));
@@ -2186,7 +2204,12 @@ private:
                     }
                     std::copy(exact, exact + MAXD, nd.base);
                     if (real) count_halves(nd, nd.base, wk, lane, false, 0);
-                    else if (hope) { wk.accepts++; wk.patience = patience; fill_slots(nd, wk, bd, lane, listed); }
+                    else if (hope) {
+                        wk.accepts++; wk.patience = patience;
+                        if (rival > goal_now) set_need(rival);
+                        fill_slots(nd, wk, bd, lane, listed, bar);
+                        if (rival > goal_now && need == rival) set_need(goal_now);
+                    }
                 }
             }
             if (wk.accepts == before && !stop.load(std::memory_order_relaxed)) barren.add(total, goal_now);
@@ -2605,13 +2628,15 @@ private:
     /// All the pieces are fixed: goes through every way to fill them, with rounding and noise exactly as on the site.
     /// The jewels of a set of pieces, slot by slot with the site's own numbers. Ways that waste little come first:
     /// if one of them works, the bar goes up and most of the others are never looked at.
-    void fill_slots(Node& nd, Worker& wk, const Bound& bd, int lane, bool listed) {
+    /// bar: what the ceiling bd was rounded for. How much a way may waste has to be measured from there, even if the bar has gone up
+    /// since: the higher bar has another rounding, and with that a build can have more to spare than bd says.
+    void fill_slots(Node& nd, Worker& wk, const Bound& bd, int lane, bool listed, double bar) {
         if (picky_sockets(nd)) {
             tall_all.values(m, bd.ext, wk.jv.data());
             wk.F->reset(jall, wk.jv.data());
         }
         for (double room = 0.4;; room *= 2.5) {
-            const double all_of_it = room_of(bd);
+            const double all_of_it = bd.L - bar + 1e-7;
             if (listed) fill_from_list(nd, wk, bd, std::min(room, all_of_it)); else fill_slots(nd, wk, bd, lane, std::min(room, all_of_it));
             if (room >= all_of_it || stop.load(std::memory_order_relaxed) || wk.patience < 0) return;
         }
@@ -2712,18 +2737,22 @@ private:
             for (size_t k = 0; k < w.size(); k++) for (int p = 0; p < P; p++) { v[k * P + p] = dot(w[k].row, L.ext[p], stride); top[p] = std::max(top[p], v[k * P + p]); }
             for (int p = 0; p < P; p++) most_left[i][p] = most_left[i + 1][p] + top[p];
         }
-        alignas(64) double after[7][MAXD] = {};             // what the pieces still to come add up to before their jewels
+        alignas(64) double after[7][MAXD] = {}; int own[7] = {};                         // what the pieces still to come add up to before their jewels; sockets of the picky ones
         for (int i = n - 1; i >= 0; i--) {
             const size_t id = size_t(nd.piece[order[i]]);
             for (int k = 0; k < D; k++) after[i][k] = after[i + 1][k] + U[id * stride + k];
-            if (cands[id].picky) after[i][m + 1] += cands[id].sockets;
+            if (cands[id].picky) { after[i][m + 1] += cands[id].sockets; own[i] = cands[id].sockets; }
+            own[i] += own[i + 1];
         }
+        // The price of a socket covers the best jewel for ordinary pieces. The picky ones can have better, so theirs may be worth more
+        alignas(64) double more[P] = {};
+        if (own[0]) for (int p = 0; p < P; p++) { double best = 0; tall_all.best(m, L.ext[p], best); more[p] = std::max(0.0, best - L.ext[p][m + 1]); }
         const bool odd = has_odd(nd);
         auto hopeful = [&](int i, const double* now) {     // can the slots from i on still make up for what these ones lost to rounding?
             alignas(64) double sum[MAXD]; double bar = bar_now();
             for (int k = 0; k < stride; k++) sum[k] = now[k] + after[i][k];
             if (!odd) round_needs(sum, bar);
-            for (int p = 0; p < P; p++) if (dot(sum, L.ext[p], stride) + L.fixed[p] < bar) return false;
+            for (int p = 0; p < P; p++) if (dot(sum, L.ext[p], stride) + L.fixed[p] + own[i] * more[p] < bar) return false;
             auto could = [&](bool free_) { bool seen = false; return !count_once(nd, sum, wk, lane, true, bar, free_, most_steps[0], seen) || seen; };
             return (!maxima || could(true)) && could(false);
         };
