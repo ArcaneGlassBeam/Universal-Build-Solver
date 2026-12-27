@@ -244,12 +244,12 @@ In a mathematician's terms: the lemmas above are proved, and the case analysis i
 
 | Version | What it is | 19 test searches | The example above |
 |---|---|---|---|
-| First Contact Iteration | Python, not universal: one bounty, the most Power under four rules | cannot do most of them; 17 s for the first | cannot do it |
+| First Contact Iteration | Python, not universal: one bounty, the most Power under four rules. In `python/` | cannot do most of them; 17 s for the first | cannot do it |
 | Gambit's Iteration | Python: any goal and any rules. In `python/` | 44 min | 12 min: 63.6 Power, no proof |
 | Glass' Iteration | C++: a rewrite with its own search instead of general solvers | 2.3 s | 1 min 43 s |
 | Glass' Segmented Iteration | C++, checked against the compiler's assembly: the current version | 1.9 s | about 40 s |
 
-**First Contact Iteration.** It handed the whole problem to general solvers: HiGHS for the ceiling and for the shortlist of pieces, CP-SAT for the build. The target started at the ceiling and dropped until CP-SAT found a build that reached it. That was enough to prove a best build for one bounty in 17 seconds. It is not included in the repository.
+**First Contact Iteration.** It handed the whole problem to general solvers: HiGHS for the ceiling and for the shortlist of pieces, CP-SAT for the build. The target started at the ceiling and dropped until CP-SAT found a build that reached it. That was enough to prove a best build for one bounty in 17 seconds. [`python/first_contact.py`](python/first_contact.py) contains the original code, with only a note and the file name in its description changed. It predates the correction for shields, so its ceiling for "shields allowed", 150.02 Power instead of 142.16, still counts a jewel socket in the shield.
 
 **Gambit's Iteration.** Eight features made it work for any rules: player levels, EP as a goal, class gear and shields, insanity, maximums, forced and banned items, weighted goals and lower jewel tiers. HiGHS finds the prices, SCIP the ceiling in whole numbers, and CP-SAT the build. It remains in the repository because it searches with other software than the C++ versions, which makes it a good check.
 
@@ -399,6 +399,7 @@ The tests were repeated after the threads began to share a list, with 14,280 fur
 | `search.hpp` | The search and its proof |
 | `ao_solver.cpp` | Options and output |
 | `verify.hpp` | Checks the formulas against builds scored by the site itself |
+| `python/first_contact.py` | First Contact Iteration, kept for the record. Needs `pip install numpy scipy ortools` |
 | `python/ao_bounty_solver.py` | Gambit's Iteration. Needs `pip install numpy scipy ortools` |
 | `docs/assembly/` | The compiler's assembly for the hottest function, the script that prints it, and the hand-written version it was compared with |
 | `tests/` | See below. `tests/count.cpp` counts the builds for the section on proof |
