@@ -242,6 +242,12 @@ static Problem make(const std::string& blob, uint64_t seed, int fixed_level) {
         if (atl_ok && ask.atlantean() && chance(r, 0.7) && std::find(few.begin(), few.end(), eng.atlantean) == few.end()) few.push_back(eng.atlantean);
         it.valid = few;
     }
+    // One in four: the items share their modifiers, so that exchanging those between two pieces is often possible
+    if (Rng c(seed ^ 0x5bd1e995); chance(c, 0.25)) {
+        std::vector<int> both; for (int i : p.items) for (int v : eng.items[i].valid) if (int(both.size()) < 3 && std::find(both.begin(), both.end(), v) == both.end()) both.push_back(v);
+        const Engine whole(blob, level);
+        for (int i : p.items) { auto& own = whole.items[i].valid; std::vector<int> few; for (int v : both) if (std::find(own.begin(), own.end(), v) != own.end()) few.push_back(v); eng.items[i].valid = few; }
+    }
     std::shuffle(eng.enchants.begin(), eng.enchants.end(), r); 
     if (piles) std::stable_partition(eng.enchants.begin(), eng.enchants.end(), [](const Enchant& e) { return e.warding > 0; });
     eng.enchants.resize(size_t(piles + pick(r, 4)));

@@ -1,5 +1,6 @@
 ao_solver
 tests/fuzz
+tests/swaps
 __pycache__/
 # the site's data: downloaded on the first run, not ours to share
 *.bin

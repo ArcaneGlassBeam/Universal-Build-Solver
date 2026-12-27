@@ -1,5 +1,5 @@
 # make            build ./ao_solver for this computer
-# make test       run 19 searches with known answers, then 30 seconds of random problems against brute force
+# make test       run 19 searches with known answers, then 30 seconds of random problems against brute force and 10 of the swap rule
 CXX ?= g++
 CXXFLAGS ?= -O3 -march=native -mprefer-vector-width=512
 # -ffp-contract=off: the stat math has to round exactly like the site's, so the compiler may not merge steps
@@ -14,11 +14,15 @@ ao_solver: ao_solver.cpp $(HEADERS)
 tests/fuzz: tests/fuzz.cpp $(HEADERS)
 	$(CXX) $(CXXFLAGS) -o $@ $< -lz -pthread
 
-test: ao_solver tests/fuzz
+tests/swaps: tests/swaps.cpp $(HEADERS)
+	$(CXX) $(CXXFLAGS) -o $@ $< -lz -pthread
+
+test: ao_solver tests/fuzz tests/swaps
 	python3 tests/searches.py $(if $(DATA),--data $(DATA))
 	./tests/fuzz $(or $(DATA),ao_gear_equipment.bin) 1 1000000 $$(nproc) 0 30
+	./tests/swaps $(or $(DATA),ao_gear_equipment.bin) 1 10
 
 clean:
-	rm -f ao_solver tests/fuzz
+	rm -f ao_solver tests/fuzz tests/swaps
 
 .PHONY: test clean

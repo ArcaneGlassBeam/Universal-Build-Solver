@@ -175,12 +175,18 @@ template <class T> struct Aligned {
     void deallocate(T* p, size_t) { ::operator delete(p, std::align_val_t(64)); }
     bool operator==(const Aligned&) const { return true; }
 };
-using Table = std::vector<double, Aligned<double>>;
+using Table = std::vector<double, Aligned<double>>; using Floats = std::vector<float, Aligned<float>>;
 
 // Eight numbers at a time. One instruction each with AVX-512; without it the compiler splits them up.
 using V8 = double __attribute__((vector_size(64)));
 inline V8 load(const double* p) { return *reinterpret_cast<const V8*>(p); }             // p must be aligned to 64 bytes
 inline void store(double* p, V8 x) { *reinterpret_cast<V8*>(p) = x; }
+inline V8 load(const float* p) { using F8 = float __attribute__((vector_size(32))); return __builtin_convertvector(*reinterpret_cast<const F8*>(p), V8); }
+using S16 = short __attribute__((vector_size(32)));
+inline bool none(S16 mask) { const auto k = std::bit_cast<std::array<long long, 4>>(mask); return !(k[0] | k[1] | k[2] | k[3]); }
+using F16 = float __attribute__((vector_size(64))); using I16 = int __attribute__((vector_size(64)));                  // sixteen at a time
+inline F16& sixteen(float* p) { return *reinterpret_cast<F16*>(p); }                    // p must be aligned to 64 bytes
+inline const F16& sixteen(const float* p) { return *reinterpret_cast<const F16*>(p); }
 inline V8 all(double x) { return x - V8{}; }
 #ifdef __AVX512F__
 inline V8 madd(V8 a, V8 b, V8 c) { return _mm512_fmadd_pd(a, b, c); }                   // a * b + c
@@ -198,34 +204,51 @@ inline double sum(V8 a) { double t = 0; for (int i = 0; i < 8; i++) t += a[i]; r
 inline V8 without(V8 a, int k) { V8 b; for (int i = 0; i < 8; i++) b[i] = a[i & ~k]; return b; }
 #endif
 
-/// Which of 16 numbers are below x, one bit each
-inline unsigned below16(const float* a, float x) {
+inline bool any(u64 __attribute__((vector_size(64))) x) {
 #ifdef __AVX512F__
-    return _mm512_cmp_ps_mask(_mm512_load_ps(a), _mm512_set1_ps(x), _CMP_LT_OQ);
+    return _mm512_test_epi64_mask(reinterpret_cast<__m512i>(x), reinterpret_cast<__m512i>(x));
 #else
-    unsigned k = 0; for (int i = 0; i < 16; i++) k |= unsigned(a[i] < x) << i;
-    return k;
+    u64 y = 0; for (int i = 0; i < 8; i++) y |= x[i];
+    return y;
 #endif
 }
 
-/// The same for 16 pairs of numbers: a < b
-inline unsigned below16(const float* a, const float* b) {
+/// Which of 16 numbers are below the ones in b, one bit each
+inline unsigned below(F16 a, F16 b) {
 #ifdef __AVX512F__
-    return _mm512_cmp_ps_mask(_mm512_load_ps(a), _mm512_load_ps(b), _CMP_LT_OQ);
+    return _mm512_cmp_ps_mask(a, b, _CMP_LT_OQ);
 #else
     unsigned k = 0; for (int i = 0; i < 16; i++) k |= unsigned(a[i] < b[i]) << i;
     return k;
 #endif
 }
-
-/// Floats next to 16 numbers: never lower than them, and never higher
-inline void floats_above(const double* a, float* out) {
+/// The largest of 16 numbers
+inline int largest(I16 a) {
 #ifdef __AVX512F__
-    for (int i = 0; i < 16; i += 8) _mm256_store_ps(out + i, _mm512_cvt_roundpd_ps(_mm512_load_pd(a + i), _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC));
+    return _mm512_reduce_max_epi32(reinterpret_cast<__m512i>(a));
 #else
-    for (int i = 0; i < 16; i++) { out[i] = float(a[i]); if (double(out[i]) < a[i]) out[i] = std::nextafter(out[i], HUGE_VALF); }
+    int x = a[0]; for (int i = 1; i < 16; i++) x = std::max(x, a[i]);
+    return x;
 #endif
 }
+/// a + b, never rounded down, and a - b, never rounded up. Without AVX-512 by adding two units in the last place.
+inline F16 sum_above(F16 a, F16 b) {
+#ifdef __AVX512F__
+    return _mm512_add_round_ps(a, b, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC);
+#else
+    const F16 x = a + b; return x + (x < 0 ? -x : x) * 0x1p-22f;
+#endif
+}
+inline F16 gap_below(F16 a, F16 b) {
+#ifdef __AVX512F__
+    return _mm512_sub_round_ps(a, b, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+#else
+    const F16 x = a - b; return x - (x < 0 ? -x : x) * 0x1p-22f;
+#endif
+}
+
+/// The float next to a number, never lower than it, and the same for 16 numbers, never higher
+inline float float_above(double x) { const float f = float(x); return double(f) < x ? std::nextafter(f, HUGE_VALF) : f; }
 inline void floats_below(const double* a, float* out) {
 #ifdef __AVX512F__
     for (int i = 0; i < 16; i += 8) _mm256_store_ps(out + i, _mm512_cvt_roundpd_ps(_mm512_load_pd(a + i), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
@@ -236,9 +259,8 @@ inline void floats_below(const double* a, float* out) {
 
 /// Swaps the rows and columns of a 16 x 16 table. to: the first row, `apart` floats to the next.
 inline void turned(const float* from, float* to, size_t apart) {
-    using V16 = float __attribute__((vector_size(64)));
-    V16 a[16], b[16];
-    for (int i = 0; i < 16; i++) a[i] = *reinterpret_cast<const V16*>(from + 16 * i);
+    F16 a[16], b[16];
+    for (int i = 0; i < 16; i++) a[i] = sixteen(from + 16 * i);
     for (int round = 0; round < 4; round++) {               // shuffling the cards perfectly four times does it
         for (int i = 0; i < 8; i++) {
             b[2 * i] = __builtin_shufflevector(a[i], a[i + 8], 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
@@ -246,7 +268,7 @@ inline void turned(const float* from, float* to, size_t apart) {
         }
         for (int i = 0; i < 16; i++) a[i] = b[i];
     }
-    for (int i = 0; i < 16; i++) *reinterpret_cast<V16*>(to + apart * size_t(i)) = a[i];
+    for (int i = 0; i < 16; i++) sixteen(to + apart * size_t(i)) = a[i];
 }
 
 /// a . b, where n is a multiple of 8
@@ -404,6 +426,7 @@ private:
     struct Cand {                                           // a piece that made the shortlist
         int variant, enchant, block, name, sub, magic, style, sockets, type;
         bool tmpl, picky; uint8_t need, bars;               // picky: only works with the right jewels on it
+        bool shaky;                                         // Atlantean, and some jewels cancel a negative stat, which makes it give something else
         uint16_t edge;                                      // stats that sit right on a tenth, so noise can cost 0.1
         double x[NS];                                       // stats in tenths, without the jewels
         double part[4][NS];                                 // what the site adds up: before the jewels, enchant, modifier, faction
@@ -435,7 +458,22 @@ private:
     struct Sums { double per = 0; std::vector<int> next; } sums_of[MAXD];                // per 0: no use
     std::vector<int> jall, jpool;                           // jewels in play: for picky pieces, and for the rest
     std::vector<Cand> cands; Table U;                       // U: each candidate as goal, rules, sockets
-    struct Brief { int name, group; uint8_t sub, sockets, need, bars; bool picky, typed; };     // the little that the inner loops ask of it, close together
+    struct alignas(16) Brief {                              // the little that the inner loops ask of it, close together
+        int16_t name, group; uint8_t sub, sockets, need, bars, block; int8_t magic, style; bool arcanium, typed, tmpl, picky;
+    };
+    /// The mirrored pairs, see outdone(). Kinds: which item and level, which modifier and faction, which enchant
+    struct Mirrors {
+        struct alignas(64) One {                            // what most pairs need, in one cache line
+            S16 about = {};                                 // the first 16 rows, scaled to 15000 at most and rounded down
+            i64 rank = -4'000'000'000'000'000'000; int item = 0, extra = 0, enchant = 0;
+            unsigned asks = 0;                              // of its jewels: a bit for the sockets, one for `bars` if picky, and `need`. It works with those of a piece that asks for all of that
+        };
+        struct Sum { unsigned edge = 0; std::array<int16_t, NS> made = {}; };              // made: which numbers the site adds up, per stat
+        int extras = 0, enchants = 0; std::vector<One, Aligned<One>> of; std::vector<Sum> sum; std::vector<int> id;     // id: by the three kinds. What can't be used gets the last of `of`, which is never better
+        Table cost;                                         // [stat * stride]: what a tenth less of a stat costs at most, by row
+        Table gain;                                         // and what it brings
+        int at(int item, int extra, int enchant) const { return id[(size_t(item) * extras + extra) * enchants + enchant]; }
+    } mirrors;
     std::vector<Brief> brief;                               // group: two of a group can't be worn together. typed: Arcanium or fighting style
     Bound root; double root_block[BLOCKS] = {}, root_pair = 0; std::vector<double> root_v, root_mask;
 
@@ -829,9 +867,10 @@ private:
     // --------------------------------------------------------------- finding the prices
     /// price(ext, w, fills, vals) works out the best choice per block; column(b, out) writes it as a vector.
     /// part: while this is true, price only looks at the most promising pieces, which is quick but proves nothing.
-    template <class Price, class Column>
+    /// spare(ext, y, tol, b): a column for block b that is already known and improves the answer, or nothing.
+    template <class Price, class Column, class Spare>
     bool find_prices(double base, const double* need_rows, double pool, int blocks, const bool* must_, const std::vector<int>& list,
-                     bool fills, Price price, Column column, Bound& out, Simplex& lp, double* jv, Fills& F, double bar, bool whole = false, bool* part = nullptr) {
+                     bool fills, Price price, Column column, Spare spare, Bound& out, Simplex& lp, double* jv, Fills& F, double bar, bool whole = false, bool* part = nullptr) {
         constexpr double tol = 1e-8;
         lp.start(m, blocks, need_rows, pool, must_);
         out.L = INF;
@@ -848,7 +887,16 @@ private:
                 int top = -1; double most = 0;
                 for (int j : list) { double v = jv[j] = dot(&JU[size_t(j) * stride], ext, stride); if (v > most) { most = v; top = j; } }
                 socket = std::max(most, lp.y[m]);
-                if (top < 0 || !(most - lp.y[m] > tol)) break;
+                if (top < 0 || !(most - lp.y[m] > tol)) {   // then what helped in similar cases
+                    ext[m + 1] = socket;
+                    int block; const double* u = spare(ext, lp.y + m + 1, tol, block);
+                    if (!u) break;
+                    std::fill(a, a + lp.R, 0.0);
+                    for (int c = 0; c < m; c++) a[c] = u[1 + c];
+                    a[m] = -u[m + 1]; a[m + 1 + block] = 1;
+                    if (!lp.enter(a, u[0], -1, tol)) break;
+                    continue;
+                }
                 std::fill(a, a + lp.R, 0.0);
                 const double* u = &JU[size_t(top) * stride];
                 for (int c = 0; c < m; c++) a[c] = u[1 + c];
@@ -989,7 +1037,7 @@ private:
             for (int i = 0; i < n; i++) add(picks[got[i].id]);
         };
         double socks = 0;
-        find_prices(0, rhs, socks, int(blocks.size()), musts, jall, ask.atlantean(), price, column, root, *simplex, jv.data(), *F, -INF);
+        find_prices(0, rhs, socks, int(blocks.size()), musts, jall, ask.atlantean(), price, column, [](const double*, const double*, double, int&) -> const double* { return nullptr; }, root, *simplex, jv.data(), *F, -INF);
         // Work out once more, at the best prices, what the best choices are worth
         alignas(64) double w[16]; double vals[BLOCKS];
         weights(root.ext, w);
@@ -1072,6 +1120,27 @@ private:
             for (int j : jall) touched_all |= unsigned(jewels[j].x[s] != 0) << s;
         }
         cands.clear();
+        // Whether noise costs a stat a tenth depends on the jewels, because the site adds them up in the middle. Few pieces have
+        // jewels in play with which it does, so try them all: only the numbers matter, and there are not many different ones.
+        struct Loses {
+            const Search& S; const std::vector<int>& js;
+            struct Hash { size_t operator()(const std::array<double, 5>& a) const { u64 h = 0; for (double x : a) h = (h ^ std::bit_cast<u64>(x)) * 0x9E3779B97F4A7C15ull, h ^= h >> 32; return size_t(h); } };
+            std::unordered_map<std::array<double, 5>, bool, Hash> known; std::unordered_map<std::array<double, 5>, std::vector<double>, Hash> sums;
+            bool any(const Cand& c, int s) {
+                const double kind = c.sockets * NS + s;
+                auto [at, fresh] = known.try_emplace({c.part[0][s], c.part[1][s], c.part[2][s], c.part[3][s], kind}, false);
+                if (!fresh) return at->second;
+                auto& with = sums[{c.part[0][s], kind}];     // what it can be with the jewels, down to the last bit
+                if (with.empty()) {
+                    std::set<double> one{0.0}, now{c.part[0][s]};
+                    for (int j : js) one.insert(S.jewels[size_t(j)].v[s]);
+                    for (int k = 0; k < c.sockets; k++) { std::set<double> more; for (double a : now) for (double b : one) more.insert(a + b); now = std::move(more); }
+                    with.assign(now.begin(), now.end());
+                }
+                for (double x : with) { x = (x + c.part[1][s] + c.part[2][s] + c.part[3][s]) * 10; at->second |= std::floor(x) != std::round(x); }
+                return at->second;
+            }
+        } loses{*this, both, {}, {}};
         auto F = std::make_unique<Fills>(*this); alignas(64) double w[16];
         weights(root.ext, w); F->reset(every, root_v.data());
         double bars[BLOCKS];
@@ -1084,6 +1153,7 @@ private:
                  p.variant = i; p.enchant = c.id; p.block = v.block; p.name = it.name_id; p.sub = it.sub; p.magic = it.magic; p.style = it.style;
                  p.sockets = v.sockets; p.type = it.type; p.tmpl = it.tmpl; p.picky = picky; p.need = uint8_t(needs); p.bars = v.plain ? 6 : v.bars;
                  p.edge = uint16_t(edge); std::copy(x, x + NS, p.x);
+                 p.shaky = !v.plain && cancels(it, v, c.id);
                  if (!real) {
                      Bag base = eng.item_stats(it, v.level), pre = base, en, mo, fa;
                      if (v.mod >= 0 && v.mod == eng.imbued) pre.add(eng.modifier_stats(v.mod, base, v.level));
@@ -1099,14 +1169,132 @@ private:
                          p.x[s] = std::floor((p.part[0][s] + p.part[1][s] + p.part[2][s] + p.part[3][s]) * 10);
                          p.edge = uint16_t(p.edge & ~(1u << s));
                      }
+                     for (unsigned k = p.edge & relevant; k; k &= k - 1)
+                         if (const int s = std::countr_zero(k); !loses.any(p, s)) p.edge = uint16_t(p.edge & ~(1u << s));
                  }
                  cands.push_back(p);
              });
         thin_pieces();
         U.assign(cands.size() * stride, 0); brief.clear();
-        for (auto& c : cands) brief.push_back({c.name, c.sub ? -c.sub : c.name, uint8_t(c.sub), uint8_t(c.sockets), c.need, c.bars, c.picky, c.type == ARCANIUM || c.type == STRENGTH});
+        for (auto& c : cands) brief.push_back({int16_t(c.name), int16_t(c.sub ? -c.sub : c.name), uint8_t(c.sub), uint8_t(c.sockets), c.need, c.bars, uint8_t(c.block), int8_t(c.magic), int8_t(c.style),
+                                               c.type == ARCANIUM, c.type == ARCANIUM || c.type == STRENGTH, c.tmpl, c.picky});
         for (size_t i = 0; i < cands.size(); i++) vector_of(cands[i].x, cands[i].picky ? 0 : cands[i].sockets, cands[i].edge, &U[i * stride]);
         sum_up();
+        find_mirrors();
+    }
+
+    /// Can jewels bring a negative stat of this item to exactly 0? Then the site takes it for a missing one, and Atlantean gives that.
+    std::map<std::array<double, 4>, bool> cancel; std::map<std::array<double, 3>, std::set<double>> before_enchant;
+    bool cancels(const Item& it, const Variant& v, int enchant) {
+        const Bag base = eng.item_stats(it, v.level), en = enchant >= 0 ? eng.enchant_stats(enchant, v.level) : Bag{};
+        for (int s : eng.missing) {
+            const double b = base.get(s), e = en.get(s); if (!(b + e < 0)) continue;
+            auto [at, fresh] = cancel.try_emplace({b, e, double(v.sockets), double(s)}, false);
+            if (fresh) {
+                auto& sums = before_enchant[{b, double(v.sockets), double(s)}];
+                if (sums.empty()) {
+                    std::set<double> one{0.0}; for (auto& j : jewels) one.insert(j.v[s]);
+                    sums = {b}; for (int k = 0; k < v.sockets; k++) { std::set<double> more; for (double x : sums) for (double y : one) if (x + y < 1000) more.insert(x + y); sums = std::move(more); }
+                }
+                for (double x : sums) at->second |= x + e == 0;
+            }
+            if (at->second) return true;
+        }
+        return false;
+    }
+
+    // Two pieces of a build can exchange their enchants, or their modifiers and factions, or both. The totals stay nearly the same: only
+    // the rounding differs. So of up to four such pairs, one is often at least as good as another in the goal and in every rule, and
+    // the other needs no search. Two things keep that from ruling out the best build:
+    //   - Every exchange has to raise the sum of the ranks, so no two pairs can rule each other out, not even in a circle.
+    //   - Both new pieces have to be on the shortlist, and to work with the same jewels.
+    void find_mirrors() {
+        Mirrors& M = mirrors; M = {};
+        std::map<std::array<int, 2>, int> items; std::map<std::array<int, 3>, int> extras; std::map<int, int> enchants;
+        std::map<std::array<double, 5>, int16_t> made;
+        M.of.resize(cands.size() + 1); M.sum.resize(cands.size());
+        double scale[16] = {}; const int rows_ = std::min(m + 1, 16);
+        for (size_t i = 0; i < cands.size(); i++) for (int k = 0; k < rows_; k++) scale[k] = std::max(scale[k], std::fabs(U[i * stride + k]));
+        for (double& x : scale) x = x > 0 ? 15000 / x : 0;
+        for (size_t i = 0; i < cands.size(); i++) {
+            const Cand& c = cands[i]; const Variant& v = variants[size_t(c.variant)]; auto& o = M.of[i]; auto& made_ = M.sum[i];
+            o.asks = 1u << brief[i].sockets | (brief[i].picky ? 0x100u << brief[i].bars | unsigned(brief[i].need) << 16 : 0);
+            for (int k = 0; k < rows_; k++) o.about[k] = int16_t(std::floor(U[i * stride + k] * scale[k]));
+            o.item = items.emplace(std::array{v.item, v.level}, int(items.size())).first->second;
+            o.extra = extras.emplace(std::array{v.mod, v.faction, v.gives}, int(extras.size())).first->second;
+            o.enchant = enchants.emplace(c.enchant, int(enchants.size())).first->second;
+            made_.edge = real ? 0 : c.edge & relevant;
+            for (int s = 0; s < NS; s++) if (!real && relevant >> s & 1) {
+                if (made.size() >= 32000) { M = {}; return; }
+                made_.made[s] = made.emplace(std::array{c.part[0][s], c.part[1][s], c.part[2][s], c.part[3][s], double(s)}, int16_t(made.size())).first->second;
+            }
+            double sum = 0; for (int k = 0; k <= m; k++) sum += U[i * stride + k];
+            if (std::fabs(sum) > 1e8) { M = {}; return; }
+            o.rank = i64(std::llround(sum * 0x1p16)) * 0x10000 + i64(u64(i + 1) * 0x9E3779B97F4A7C15ull >> 48);
+        }
+        const size_t size = items.size() * extras.size() * enchants.size();
+        if (size > 30000000) { M = {}; return; }
+        M.extras = int(extras.size()); M.enchants = int(enchants.size()); M.id.assign(size, int(cands.size()));
+        for (size_t i = 0; i < cands.size(); i++) if (!cands[i].shaky) { const auto& o = M.of[i]; M.id[(size_t(o.item) * M.extras + o.extra) * M.enchants + o.enchant] = int(i); }
+        M.cost.assign(size_t(NS) * stride, 0); M.gain = M.cost;
+        for (int s = 0; s < WAR; s++) for (int k = 0; k <= m; k++) { const double a = k ? A[k - 1][s] : G[s]; M.cost[size_t(s) * stride + k] = std::max(0.0, a); M.gain[size_t(s) * stride + k] = std::max(0.0, -a); }
+    }
+    /// Takes the pieces off the list that need no search next to a. In groups, so that memory has time to deliver what they need.
+    void drop_outdone(int a, std::vector<int>& list) const {
+        const Mirrors& M = mirrors; if (M.id.empty()) return;
+        constexpr size_t N = 16; const auto& x = M.of[size_t(a)]; size_t kept = 0;
+        for (size_t i = 0; i < std::min(N, list.size()); i++) __builtin_prefetch(&M.of[size_t(list[i])]);
+        for (size_t from = 0; from < list.size(); from += N) {
+            const size_t n = std::min(N, list.size() - from), ahead = std::min(from + 2 * N, list.size());
+            int c[N][3], d[N][3];
+            for (size_t i = from + N; i < ahead; i++) __builtin_prefetch(&M.of[size_t(list[i])]);
+            for (size_t i = 0; i < n; i++) {
+                const auto& y = M.of[size_t(list[from + i])];
+                __builtin_prefetch(&M.id[(size_t(y.item) * M.extras + y.extra) * M.enchants + x.enchant]); __builtin_prefetch(&M.id[(size_t(y.item) * M.extras + x.extra) * M.enchants + y.enchant]);
+            }
+            for (size_t i = 0; i < n; i++) {
+                const auto& y = M.of[size_t(list[from + i])];
+                c[i][0] = M.at(x.item, x.extra, y.enchant); d[i][0] = M.at(y.item, y.extra, x.enchant);           // the enchants change places
+                c[i][1] = M.at(x.item, y.extra, x.enchant); d[i][1] = M.at(y.item, x.extra, y.enchant);           // the modifiers and factions
+                c[i][2] = M.at(x.item, y.extra, y.enchant); d[i][2] = M.at(y.item, x.extra, x.enchant);           // both
+                for (int how = 0; how < 3; how++) __builtin_prefetch(&M.of[size_t(d[i][how])]);
+            }
+            for (size_t i = 0; i < n; i++) {
+                const int b = list[from + i]; unsigned maybe = 0; bool gone = false;
+                for (int how = 0; how < 3; how++) maybe |= unsigned(promising(M.of[size_t(c[i][how])], M.of[size_t(d[i][how])], x, M.of[size_t(b)])) << how;
+                for (; maybe && !gone; maybe &= maybe - 1) { const int how = std::countr_zero(maybe); gone = replaces(c[i][how], d[i][how], a, b) || replaces(c[i][how], d[i][how], b, a); }
+                list[kept] = b; kept += !gone;
+            }
+        }
+        list.resize(kept);
+    }
+    /// A first test, without branches because it goes either way: can w and z replace x and y?
+    static bool promising(const Mirrors::One& w, const Mirrors::One& z, const Mirrors::One& x, const Mirrors::One& y) {
+        // Rounded down, a sum of two is less than 2 too low. So this only stops pairs that are worse in some row
+        const bool fits = !((w.asks & ~x.asks) | (z.asks & ~y.asks)) | !((w.asks & ~y.asks) | (z.asks & ~x.asks));
+        return fits & (w.rank + z.rank > x.rank + y.rank) & none(w.about + z.about + short(2) <= x.about + y.about);
+    }
+    /// Can a build with the pieces a and b be left out, because another one with a mirrored pair is at least as good?
+    bool outdone(int a, int b) const { std::vector<int> list{b}; drop_outdone(a, list); return list.empty(); }
+    /// Are c and d together at least as good as a and b, with the jewels of a on c and those of b on d?
+    bool replaces(int c, int d, int a, int b) const {
+        if (mirrors.of[size_t(c)].asks & ~mirrors.of[size_t(a)].asks || mirrors.of[size_t(d)].asks & ~mirrors.of[size_t(b)].asks) return false;
+        const double *uc = &U[size_t(c) * stride], *ud = &U[size_t(d) * stride], *ua = &U[size_t(a) * stride], *ub = &U[size_t(b) * stride];
+        for (int k = 0; k <= m; k += 8)
+            if (below(load(uc + k) + load(ud + k), load(ua + k) + load(ub + k) - all(1e-9)) & (m - k >= 7 ? 255u : (2u << (m - k)) - 1)) return false;
+        for (int s = WAR; s < NS; s++) if (relevant >> s & 1 && cands[size_t(c)].x[s] + cands[size_t(d)].x[s] != cands[size_t(a)].x[s] + cands[size_t(b)].x[s]) return false;
+        // Float noise can take a tenth off the new pieces, or off the old ones where less is better, unless the site adds up the same numbers
+        Table lose; const auto& M = mirrors;
+        for (auto [p, q] : {std::pair(c, a), std::pair(d, b)}) {
+            const auto &x = M.sum[size_t(p)], &y = M.sum[size_t(q)];
+            for (unsigned k = x.edge | y.edge; k; k &= k - 1) {
+                const int s = std::countr_zero(k); if (x.made[s] == y.made[s]) continue;
+                if (lose.empty()) lose.assign(size_t(m) + 1, 0);
+                for (int r = 0; r <= m; r++) lose[size_t(r)] += (x.edge >> s & 1 ? M.cost[size_t(s) * stride + r] : 0) + (y.edge >> s & 1 ? M.gain[size_t(s) * stride + r] : 0);
+            }
+        }
+        if (!lose.empty()) for (int r = 0; r <= m; r++) if (uc[r] + ud[r] - lose[size_t(r)] < ua[r] + ub[r] - 1e-9) return false;
+        return true;
     }
 
     /// Is p at least as good as q in every rule and the goal, even if noise costs p a tenth where they differ?
@@ -1163,6 +1351,7 @@ private:
             bool gone = false; int others[3], n = 0;
             auto beats = [&](int p) {
                 const Cand& a = cands[p];
+                if (a.shaky) return false;
                 if (n && a.name != b.name && std::find(others, others + n, a.name) != others + n) return false;
                 if ((a.sub && a.sub != b.sub) || (a.tmpl && !(b.tmpl && a.type == b.type))) return false;
                 if ((a.magic >= 0 && a.magic != b.magic) || (a.style >= 0 && a.style != b.style)) return false;
@@ -1243,13 +1432,21 @@ private:
     };
     /// One way to fill the sockets of a piece: the jewels in order, and what the site shows for the slot.
     struct alignas(64) Way { double row[MAXD]; double worth; int n; std::array<int, 6> order; };
+    static constexpr int P = 16, LEVELS = 64;               // sets of prices to compare at; steps to tell apart in each
     struct Lanes;
+    struct Pool {                                           // columns of earlier linear programs
+        static constexpr int SIZE = 64;
+        struct One { alignas(64) double u[MAXD]; int block = 0, n = 0, id[3] = {}; };
+        std::vector<One> all = std::vector<One>(SIZE), fresh; int next = 0;
+        std::vector<unsigned> seen; unsigned now = 0;       // which pieces are in play, by the number of the case
+    };
     struct Worker {
+        Pool pool;
         std::unique_ptr<Simplex> lp = std::make_unique<Simplex>();
         std::unique_ptr<Fills> F;
         std::vector<double> jv;
+        std::vector<u64, Aligned<u64>> bits; bool made[P * LEVELS] = {}; int ends[LEVELS]; int hits[P] = {};                 // see accessories()
         Table kept_rows, way_worth[6], Rtop;
-        std::vector<float, Aligned<float>> V16, tops;       // V again, lane by lane: all pieces in lane 0, then all in lane 1. tops: the most of each lane in 16 pieces
         /// The jewels a set of pieces could have, as how many of each kind of half
         struct List {
             int n = 0; Table slack;                         // [k * stride]: what the site's numbers could reach at most, less what they have to
@@ -1257,9 +1454,12 @@ private:
         } list;
         Table way_loss[6]; std::vector<uint8_t, Aligned<uint8_t>> way_count[6]; std::vector<int> way_fits[6];
         int index = 0;                                      // which worker this is, from 0
+        Table worth[BLOCKS]; alignas(64) double worth_ext[MAXD] = {}; bool worth_fills = false;       // what each piece of a node was worth when all were last looked at, and at which prices
+        std::vector<double> first;                          // the same for the accessories that are still in play
         long ticks = 0, beats = 0, leaf_runs = 0, patience = 0, accepts = 0;                        // accepts: sets of pieces that had a chance
         std::unique_ptr<Lanes> lanes;
-        Table V, best; std::vector<std::pair<double, int>> order; std::vector<int> id, group;          // the accessories being tried, best first
+        Floats V, V16, best;                                // V16: V again, lane by lane, that is all pieces in lane 0, then all in lane 1. best: of the pieces after each one
+        std::vector<std::pair<double, int>> order; std::vector<int> id, group;          // the accessories being tried, best first
         Table JV, Jtop; std::vector<std::pair<double, int>> kinds; std::vector<int> used, count, have; std::vector<Way> ways[6];   // the same for the jewels
     };
 
@@ -1274,10 +1474,10 @@ private:
     } barren;
     std::deque<Node> queue; std::condition_variable wake; int busy = 0; std::atomic<int> waiting{0};
 
-    bool compatible(const Picked& nd, const Cand& c) const {
-        if (c.type != ARCANIUM && c.type != STRENGTH) return true;
-        if (c.tmpl) return c.type == ARCANIUM ? !nd.magics : !nd.styles;
-        if (c.type == ARCANIUM ? nd.blank_magic : nd.blank_style) return false;
+    bool compatible(const Picked& nd, const Brief& c) const {
+        if (!c.typed) return true;
+        if (c.tmpl) return c.arcanium ? !nd.magics : !nd.styles;
+        if (c.arcanium ? nd.blank_magic : nd.blank_style) return false;
         uint32_t mag = nd.magics | (c.magic >= 0 ? 1u << c.magic : 0), sty = nd.styles | (c.style >= 0 ? 1u << c.style : 0);
         int room = 2, used = 0;                             // 2 magics, or 2 styles, or 1 of each. Named ones count as taken
         if (ask.magics) room -= int(ask.magics->size()); else used += std::popcount(mag);
@@ -1285,12 +1485,12 @@ private:
         return used <= room;
     }
     void fix(Picked& nd, int id) const {
-        const Cand& c = cands[id];
+        const Brief& c = brief[size_t(id)];
         nd.piece[nd.fixed] = id; nd.filled[nd.fixed] = !c.picky; nd.fixed++;
         for (int k = 0; k < D; k++) nd.base[k] += U[size_t(id) * stride + k];
         if (c.magic >= 0) nd.magics |= 1u << c.magic;
         if (c.style >= 0) nd.styles |= 1u << c.style;
-        nd.blank_magic |= c.tmpl && c.type == ARCANIUM; nd.blank_style |= c.tmpl && c.type == STRENGTH;
+        nd.blank_magic |= c.tmpl && c.arcanium; nd.blank_style |= c.tmpl && c.typed && !c.arcanium;
     }
 
     void soon(int id) const { __builtin_prefetch(&U[size_t(id) * stride]); if (stride > 8) __builtin_prefetch(&U[size_t(id) * stride + 8]); __builtin_prefetch(&brief[size_t(id)]); }
@@ -1312,13 +1512,12 @@ private:
         bool noisy = false;
         for (int q = 0; q < lesses; q++) noisy |= nd.base[m + 2 + q] > 0;
         if (noisy) { musts[n] = false; blocks[n++] = -1; }
-        for (int b = 0; b < pieces; b++) for (int i : nd.act[blocks[b]]) picky |= cands[i].picky;
+        for (int b = 0; b < pieces; b++) for (int i : nd.act[blocks[b]]) picky |= brief[i].picky;
         int one[20]; Top top; const double* now_w = nullptr; alignas(64) double keep_w[16];
         constexpr size_t FEW = 150; std::vector<int> more[BLOCKS]; bool part = false;    // the lists start with the best pieces at the last prices
         for (int b = 0; b < pieces; b++) part |= nd.act[blocks[b]].size() > 4 * FEW;
         auto each = [&](int b, auto&& look) {
             const auto& act = nd.act[b];
-            if (!part) { for (size_t k = 0; k < act.size(); k++) { if (k + 8 < act.size()) soon(act[k + 8]); look(act[k]); } return; }
             for (size_t k = 0; k < std::min(FEW, act.size()); k++) look(act[k]);
             for (int i : more[b]) look(i);
         };
@@ -1326,16 +1525,27 @@ private:
         auto price = [&](const double* ext, const double* w, Fills& F, double* vals) {
             Evaluator ev{*this, ext, F};
             std::copy(w, w + 16, keep_w); now_w = keep_w;
+            if (!part) { std::copy(ext, ext + MAXD, wk.worth_ext); wk.worth_fills = picky || fills; }
             for (int b = 0; b < n; b++) {
                 vals[b] = -INF;
-                if (b < pieces && blocks[b] == B_REST) {
+                if (b < pieces && !part) {                  // all of them
+                    const auto& act = nd.act[blocks[b]]; Table& worth = wk.worth[blocks[b]]; worth.resize(act.size());
+                    const bool several = blocks[b] == B_REST; int k;
+                    if (several) top = Top{};
+                    for (size_t q = 0; q < act.size(); q++) {
+                        if (q + 8 < act.size()) soon(act[q + 8]);
+                        const int i = act[q]; const double v = worth[q] = ev(i);
+                        if (several) top.offer(v, brief[i].name, brief[i].sub, i); else if (v > vals[b]) { vals[b] = v; one[b] = i; }
+                    }
+                    Top::One got[3];
+                    if (several) vals[b] = top.best(nd.left[B_REST], got, k);
+                    if (quick) { if (several) for (int i = 0; i < k; i++) more[B_REST].push_back(got[i].id); else more[blocks[b]].push_back(one[b]); }
+                } else if (b < pieces && blocks[b] == B_REST) {
                     top = Top{};
                     each(B_REST, [&](int i) { top.offer(ev(i), brief[i].name, brief[i].sub, i); });
-                    Top::One got[3]; int k; vals[b] = top.best(nd.left[B_REST], got, k);
-                    if (quick && !part) for (int i = 0; i < k; i++) more[B_REST].push_back(got[i].id);
+                    int k; vals[b] = top.best(nd.left[B_REST], nullptr, k);
                 } else if (b < pieces) {
                     each(blocks[b], [&](int i) { if (double v = ev(i); v > vals[b]) { vals[b] = v; one[b] = i; } });
-                    if (quick && !part) more[blocks[b]].push_back(one[b]);
                 } else if (blocks[b] >= 0) {
                     const Cand& c = cands[nd.piece[blocks[b]]];
                     vals[b] = F.value(c.bars, c.sockets, c.need);
@@ -1345,6 +1555,7 @@ private:
                 }
             }
         };
+        std::vector<Pool::One>& fresh = wk.pool.fresh; fresh.clear();                    // new columns. They go into the pool at the end, because it is in use
         auto column = [&](int b, double* out) {
             std::fill(out, out + MAXD, 0.0);
             auto tenth = [&](int s, double times) {
@@ -1361,16 +1572,41 @@ private:
                 if (c.picky) fill(c);
                 for (int s = 0; s < WAR; s++) if ((c.edge & less) >> s & 1 && now_w[s] < 0) tenth(s, 1);
             };
-            if (b < pieces && blocks[b] == B_REST) {
-                Top::One got[3]; int k; top.best(nd.left[B_REST], got, k);
+            if (b < pieces) {
+                Top::One got[3]; int k = 1; got[0].id = one[b];
+                if (blocks[b] == B_REST) top.best(nd.left[B_REST], got, k);
                 for (int i = 0; i < k; i++) add(got[i].id);
-            } else if (b < pieces) add(one[b]);
+                fresh.push_back({}); auto& o = fresh.back();
+                std::copy(out, out + MAXD, o.u); o.block = blocks[b]; o.n = k; for (int i = 0; i < k; i++) o.id[i] = got[i].id;
+            }
             else if (blocks[b] >= 0) fill(cands[nd.piece[blocks[b]]]);
             else for (int q = 0; q < lesses; q++) if (int s = less_stat[q]; now_w[s] < 0) tenth(s, nd.base[m + 2 + q]);
         };
+        // The columns that the last few cases ended up with. The next case differs in one piece, so most of them fit there too.
+        // A bad one can make the prices worse, but not wrong: the ceiling is worked out from the prices alone.
+        const Pool::One* known[Pool::SIZE]; int row[Pool::SIZE], n_known = 0;
+        if (pieces) {
+            const unsigned now = ++wk.pool.now; wk.pool.seen.resize(cands.size(), 0);
+            int row_of[BLOCKS]; std::fill(row_of, row_of + BLOCKS, -1);
+            for (int b = 0; b < pieces; b++) { row_of[blocks[b]] = b; for (int i : nd.act[blocks[b]]) wk.pool.seen[size_t(i)] = now; }
+            for (auto& o : wk.pool.all) {
+                if (!o.n || row_of[o.block] < 0 || o.n > nd.left[o.block]) continue;
+                bool fits = true; for (int i = 0; i < o.n; i++) fits &= wk.pool.seen[size_t(o.id[i])] == now;
+                if (fits) { row[n_known] = row_of[o.block]; known[n_known++] = &o; }
+            }
+        }
+        const int wide_ = (m + 2 + 7) / 8 * 8;
+        auto spare = [&](const double* ext, const double* y, double tol, int& block) -> const double* {
+            int top = -1; double most = tol;
+            for (int k = 0; k < n_known; k++) if (const double v = dot(known[k]->u, ext, wide_) - y[row[k]]; v > most) { most = v; top = k; }
+            if (top < 0) return nullptr;
+            block = row[top]; return known[top]->u;
+        };
         double lack[MAXM];
         for (int c = 0; c < m; c++) lack[c] = rhs[c] - nd.base[1 + c];
-        return find_prices(nd.base[0], lack, nd.base[m + 1], n, musts, list, picky || fills, price, column, bd, *wk.lp, wk.jv.data(), *wk.F, bar, whole, &part);
+        const bool open = find_prices(nd.base[0], lack, nd.base[m + 1], n, musts, list, picky || fills, price, column, spare, bd, *wk.lp, wk.jv.data(), *wk.F, bar, whole, &part);
+        for (auto& o : fresh) { wk.pool.all[wk.pool.next] = o; wk.pool.next = (wk.pool.next + 1) % Pool::SIZE; }
+        return open;
     }
 
     void process(Node& nd, Worker& wk) {
@@ -1385,39 +1621,45 @@ private:
         bool open = false;
         for (int b = 0; b < BLOCKS; b++) open |= nd.left[b] > 0;
         if (!open) { leaf(nd, wk); return; }
-        if (ask.atlantean()) {
+        const bool known = std::equal(bd.ext, bd.ext + D, wk.worth_ext);                 // the best prices were the last ones: then all of this has been worked out
+        if (ask.atlantean() && !(known && wk.worth_fills)) {
             for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], bd.ext, stride);
             wk.F->reset(jall, wk.jv.data());
         }
 
         Evaluator ev{*this, bd.ext, *wk.F};
+        auto worth_of_all = [&](int b) -> const Table& {
+            const auto& act = nd.act[b]; Table& v = wk.worth[b];
+            if (!known) { v.resize(act.size()); for (size_t k = 0; k < act.size(); k++) { if (k + 8 < act.size()) soon(act[k + 8]); v[k] = ev(act[k]); } }
+            return v;
+        };
         using Kid = std::pair<double, int>;                 // what it costs, which piece (-1: leave the slot empty)
         std::vector<Kid> kids[BLOCKS]; int pick = -1; double now = room();
         for (int b = 0; b < BLOCKS; b++) {
             if (!nd.left[b]) continue;
             auto& list = kids[b];
             if (b == B_REST) {
-                Top top; std::vector<double> v(nd.act[b].size());
-                for (size_t k = 0; k < v.size(); k++) { int i = nd.act[b][k]; if (k + 8 < v.size()) soon(nd.act[b][k + 8]); v[k] = ev(i); top.offer(v[k], brief[i].name, brief[i].sub, i); }
+                Top top; const Table& v = worth_of_all(b); wk.first.clear();
+                for (size_t k = 0; k < v.size(); k++) { int i = nd.act[b][k]; top.offer(v[k], brief[i].name, brief[i].sub, i); }
                 int n; const double all = top.best(nd.left[b], nullptr, n);
                 double others[3]; for (int sub = 0; sub < 3; sub++) others[sub] = top.best(nd.left[b] - 1, nullptr, n, -1, sub);
                 for (size_t k = 0; k < v.size(); k++) {
                     const Brief& c = brief[nd.act[b][k]];
                     const double cost = all - v[k] - (top.has(c.name) ? top.best(nd.left[b] - 1, nullptr, n, c.name, c.sub) : others[c.sub]);
-                    if (cost <= now) list.emplace_back(cost, nd.act[b][k]);
+                    if (cost <= now) { list.emplace_back(cost, nd.act[b][k]); wk.first.push_back(v[k]); }
                 }
                 if (all <= now) list.emplace_back(all, -1);
             } else {
-                double top = must[b] ? -INF : 0; std::vector<double> v(nd.act[b].size());
-                for (size_t k = 0; k < v.size(); k++) top = std::max(top, v[k] = ev(nd.act[b][k]));
+                double top = must[b] ? -INF : 0; const Table& v = worth_of_all(b);
+                for (size_t k = 0; k < v.size(); k++) top = std::max(top, v[k]);
                 for (size_t k = 0; k < v.size(); k++) if (top - v[k] <= now) list.emplace_back(top - v[k], nd.act[b][k]);
                 if (!must[b] && top <= now) list.emplace_back(top, -1);
             }
             if (list.empty()) return;
             if (pick < 0 || pick == B_REST || (b != B_REST && list.size() < kids[pick].size())) pick = b;
         }
-        for (int b = 0; b < BLOCKS; b++) std::sort(kids[b].begin(), kids[b].end());
         if (pick == B_REST) return accessories(nd, wk, bd, kids[B_REST]);
+        for (int b = 0; b < BLOCKS; b++) std::sort(kids[b].begin(), kids[b].end());
         if (kids[pick].size() > 3) sift(nd, wk, bd, kids, pick);
         std::vector<Node> later;
         for (size_t k = 0; k < kids[pick].size(); k++) {
@@ -1429,18 +1671,19 @@ private:
             ch.magics = nd.magics; ch.styles = nd.styles; ch.blank_magic = nd.blank_magic; ch.blank_style = nd.blank_style;
             std::copy(nd.left, nd.left + BLOCKS, ch.left);
             if (id < 0) ch.left[pick] = 0; else { ch.left[pick]--; fix(ch, id); }
-            const bool strict = id >= 0 && (cands[id].type == ARCANIUM || cands[id].type == STRENGTH);       // otherwise what fitted before still fits
+            const bool strict = id >= 0 && brief[id].typed;       // otherwise what fitted before still fits
             for (int b = 0; b < BLOCKS; b++) {
                 if (!ch.left[b]) continue;
                 const auto& list = kids[b]; const double spare = room() - cost;          // the costs add up, and the lists are sorted by them
-                if (b != pick && !strict) { for (auto& kid : list) { if (kid.first > spare) break; if (kid.second >= 0) ch.act[b].push_back(kid.second); } continue; }
+                if (b != pick && !strict) { for (auto& kid : list) { if (kid.first > spare) break; if (kid.second >= 0) ch.act[b].push_back(kid.second); } if (id >= 0) drop_outdone(id, ch.act[b]); continue; }
                 // Accessories can come in any order, so only add ones further down the list
                 for (size_t q = b == pick ? k + 1 : 0; q < list.size() && list[q].first <= spare; q++) {
                     int i = list[q].second;
-                    if (i < 0 || (brief[i].typed && !compatible(ch, cands[i]))) continue;
+                    if (i < 0 || !compatible(ch, brief[i])) continue;
                     if (b == pick && (brief[i].name == brief[id].name || (brief[i].sub && brief[i].sub == brief[id].sub))) continue;
                     ch.act[b].push_back(i);
                 }
+                if (id >= 0) drop_outdone(id, ch.act[b]);
             }
             if (waiting.load(std::memory_order_relaxed) > 0 || wk.index >= threads - helpers.load(std::memory_order_relaxed)) {
                 { std::lock_guard g(lock); queue.push_back(std::move(ch)); }
@@ -1488,13 +1731,12 @@ private:
     // --------------------------------------------------------------- the last slots, without a linear program
     // Any prices give a true ceiling, so a build has to pass at all of the prices kept here. One lane of a
     // vector per set of prices: adding a piece and comparing takes a few instructions for all of them.
-    static constexpr int P = 16;
     struct Lanes {
         alignas(64) double ext[P][MAXD] = {};
         alignas(64) double row[MAXM + 1][P] = {};           // the same, by row
         double fixed[P] = {};                               // what the rules cost at these prices
-        Table V; std::vector<unsigned> at;                  // each candidate at each price, if `at` says it is up to date
-        alignas(64) unsigned version[P] = {};
+        Floats V; std::vector<unsigned> at;                 // each candidate at each price, never rounded down, and when that was worked out
+        unsigned clock = 0, news[P] = {};                   // when each lane got its prices
         std::unique_ptr<Fills> F[P];
         u64 changed = 0;                                    // lanes that got new prices
         long stamp[P] = {}, now = 0;                        // when a lane last ruled something out
@@ -1511,27 +1753,26 @@ private:
             for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], ext, stride);
             L.F[p]->reset(jall, wk.jv.data());
         }
-        L.version[p]++;
+        if (++L.clock == 0) { std::fill(L.at.begin(), L.at.end(), 0u); std::fill(L.news, L.news + P, 1u); L.clock = 1; }
+        L.news[p] = L.clock;
     }
-    double lane_value(Lanes& L, size_t i, int p) const {
-        double& v = L.V[i * P + p];
-        if (unsigned& at = L.at[i * P + p]; at != L.version[p]) {
-            const Brief& c = brief[i]; at = L.version[p];
-            v = dot(&U[i * stride], L.ext[p], stride) + (c.picky ? L.F[p]->value(c.bars, c.sockets, c.need) : 0);
+    /// What a candidate is worth in all lanes. Only the lanes with new prices take work. first: its worth in lane 0, if that is known
+    const float* lane_row(Lanes& L, size_t i, const double* first = nullptr) const {
+        float* v = &L.V[i * P];
+        if (unsigned& at = L.at[i]; at != L.clock) {
+            const Brief& c = brief[i]; int p = 0;
+            if (first) v[p++] = float_above(*first);
+            for (; p < P; p++) if (L.news[p] > at) v[p] = float_above(dot(&U[i * stride], L.ext[p], stride) + (c.picky ? L.F[p]->value(c.bars, c.sockets, c.need) : 0));
+            at = L.clock;
         }
         return v;
     }
-    /// The same in all lanes. Reading a row costs little more than reading one number of it.
-    const double* lane_row(Lanes& L, size_t i) const {
-        if (std::memcmp(&L.at[i * P], L.version, sizeof L.version) != 0) for (int p = 0; p < P; p++) lane_value(L, i, p);
-        return &L.V[i * P];
-    }
-    static void add_row(double* a, const double* b) { for (int p = 0; p < P; p += 8) store(a + p, load(a + p) + load(b + p)); }
+    static void add_row(double* a, const float* b) { for (int p = 0; p < P; p += 8) store(a + p, load(a + p) + load(b + p)); }
     /// Drops the choices for slot b that already fail at the prices in the lanes, whatever goes in the other slots.
     void sift(const Node& nd, Worker& wk, const Bound& bd, std::vector<std::pair<double, int>>* kids, int b) const {
         Lanes& L = *wk.lanes;
         const int lane = L.oldest(); L.stamp[lane] = ++L.now; set_lane(wk, lane, bd.ext);
-        alignas(64) double rest[P], none[P] = {};
+        alignas(64) double rest[P]; alignas(64) float none[P] = {};
         for (int p = 0; p < P; p++) {
             rest[p] = dot(nd.base, L.ext[p], stride) + L.fixed[p];
             for (int i = 0; i < nd.fixed; i++) if (!nd.filled[i]) { const Cand& c = cands[nd.piece[i]]; rest[p] += L.F[p]->value(c.bars, c.sockets, c.need); }
@@ -1541,19 +1782,19 @@ private:
             Top top[P]; alignas(64) double most[P]; std::fill(most, most + P, must[o] ? -INF : 0.0);
             for (auto [cost, i] : kids[o]) {
                 if (i < 0) continue;
-                const double* x = lane_row(L, size_t(i));
+                const float* x = lane_row(L, size_t(i));
                 if (o == B_REST) for (int p = 0; p < P; p++) top[p].offer(x[p], brief[i].name, brief[i].sub, i);
                 else for (int p = 0; p < P; p += 8) store(most + p, larger(load(most + p), load(x + p)));
             }
             for (int p = 0; p < P; p++) { int n; rest[p] += o == B_REST ? top[p].best(nd.left[o], nullptr, n) : most[p]; }
         }
         std::erase_if(kids[b], [&](const std::pair<double, int>& kid) {
-            return !passes(L, rest, kid.second < 0 ? none : lane_row(L, size_t(kid.second)), none, bar_now());
+            return !passes(L, rest, kid.second < 0 ? none : lane_row(L, size_t(kid.second)), bar_now());
         });
     }
-    static bool passes(Lanes& L, const double* a, const double* b, const double* c, double bar) {
+    static bool passes(Lanes& L, const double* a, const float* b, double bar) {
         for (int p = 0; p < P; p += 8)
-            if (unsigned bad = below(load(a + p) + load(b + p) + load(c + p), all(bar))) { L.stamp[p + std::countr_zero(bad)] = L.now; return false; }
+            if (unsigned bad = below(load(a + p) + load(b + p), all(bar))) { L.stamp[p + std::countr_zero(bad)] = L.now; return false; }
         return true;
     }
     /// The same test once round_needs has had its say. Only for complete sets of pieces.
@@ -1577,15 +1818,14 @@ private:
     void accessories(Node& nd, Worker& wk, const Bound& bd, const std::vector<std::pair<double, int>>& kids) {
         Lanes& L = *wk.lanes;
         set_lane(wk, 0, bd.ext);
-        int n = 0; const int slots = nd.left[B_REST];
-        wk.id.clear();
-        wk.order.clear();
-        for (auto [cost, i] : kids) if (i >= 0) wk.order.emplace_back(-lane_value(L, size_t(i), 0), i);
+        const int slots = nd.left[B_REST];
+        wk.id.clear(); wk.order.clear();
+        for (size_t k = 0; k < kids.size(); k++) if (const int i = kids[k].second; i >= 0) wk.order.emplace_back(-wk.first[k], i);
         std::sort(wk.order.begin(), wk.order.end());        // best first
         for (auto [v, i] : wk.order) wk.id.push_back(i);
-        n = int(wk.id.size());
+        const int n = int(wk.id.size()), lots = (n + 511) / 512;                         // 512 pieces to a lot
         const size_t length = size_t(n / 16 + 1) * 16;      // of a lane in V16
-        wk.V.resize(size_t(n + 1) * P); wk.V16.resize(length * P); wk.tops.resize(length); wk.best.resize(size_t(slots) * (n + 1) * P); wk.group.resize(n);
+        wk.V.resize(size_t(n + 1) * P); wk.V16.resize(length * P); wk.best.resize(size_t(slots) * (n + 1) * P); wk.group.resize(n);
         for (int k = 0; k < n; k++) wk.group[k] = brief[wk.id[k]].group;
         alignas(64) double acc[4][P];
         int chosen[3]; int depth = 0; const int before = nd.fixed;
@@ -1595,125 +1835,169 @@ private:
             double a = dot(start, L.ext[p], stride) + L.fixed[p];
             for (int i = 0; i < before; i++) if (!nd.filled[i]) { const Brief& c = brief[nd.piece[i]]; a += L.F[p]->value(c.bars, c.sockets, c.need); }
             acc[0][p] = a;
-            for (int d = 0; d < depth; d++) acc[d + 1][p] = acc[d][p] + lane_value(L, size_t(chosen[d]), p);
+            for (int d = 0; d < depth; d++) acc[d + 1][p] = acc[d][p] + lane_row(L, size_t(chosen[d]))[p];
+        };
+        // Which pieces are worth at least so much in a lane, one bit each, for LEVELS amounts per lane: the thresholds are rounded
+        // down to one of those, so nothing is missed. A row is made when it is first asked for.
+        wk.bits.resize(size_t(lots) * 8 * P * LEVELS);
+        alignas(64) float from_[P], step_[P], per_[P], most_[P];
+        auto scale = [&](int p) {                           // no threshold is lower than what the third piece needs next to the best two
+            const double lo = bar_now() - acc[0][p] - (slots > 1 ? rest(slots - 1, 0)[p] : 0.0);
+            from_[p] = float(std::min(lo, double(most_[p]))); step_[p] = (most_[p] - from_[p]) / LEVELS; per_[p] = step_[p] > 0 ? 1 / step_[p] : 0;
+            std::fill(wk.made + p * LEVELS, wk.made + (p + 1) * LEVELS, false);
         };
         auto column = [&](int p) {                          // everything that depends on lane p
             first_part(p);
-            double one = 0, two = 0; int who = 0;           // the best one or two of what is left
+            float one = 0, two = 0; int who = 0;            // the best one or two of what is left
             for (int k = n - 1; k >= 0; k--) {
-                const double v = wk.V[size_t(k) * P + p] = lane_value(L, size_t(wk.id[k]), p);
-                float f = float(v); if (double(f) < v) f = std::nextafter(f, HUGE_VALF);                     // never too low
-                wk.V16[size_t(p) * length + k] = f;
-                float& top = wk.tops[size_t(k / 16) * 16 + p]; top = k == n - 1 || k % 16 == 15 ? f : std::max(top, f);
+                const float v = wk.V[size_t(k) * P + p] = wk.V16[size_t(p) * length + k] = lane_row(L, size_t(wk.id[k]))[p];
                 if (wk.group[k] == who) one = std::max(one, v);
                 else if (v > one) { two = one; one = v; who = wk.group[k]; }
                 else if (v > two) two = v;
                 if (slots > 1) rest(1, k)[p] = one;
-                if (slots > 2) rest(2, k)[p] = one + two;
+                if (slots > 2) rest(2, k)[p] = float_above(double(one) + two);
             }
+            most_[p] = one; scale(p);
         };
         {                                                   // all lanes at once
-            for (int p = 0; p < P; p++) first_part(p);
-            V8 one[2] = {}, two[2] = {}, who[2] = {}; alignas(64) float lot[16][16];
-            for (int c = 1; c < slots; c++) std::fill(rest(c, n), rest(c, n) + P, 0.0);
+            F16 one = {}, two = {}; I16 who = {}; alignas(64) float lot[16][16];
+            for (int c = 1; c < slots; c++) std::fill(rest(c, n), rest(c, n) + P, 0.0f);
             for (int k = n; k < int(length); k++) std::fill(lot[k % 16], lot[k % 16] + 16, -HUGE_VALF);
-            auto put = [&](int k) {                         // 16 pieces, from k on
-                turned(lot[0], &wk.V16[size_t(k)], length);
-                float* top = &wk.tops[size_t(k)]; std::copy(lot[0], lot[0] + 16, top);
-                for (int i = 1; i < 16; i++) for (int p = 0; p < 16; p++) top[p] = std::max(top[p], lot[i][p]);
-            };
-            if (n % 16 == 0) put(n);
+            if (n % 16 == 0) turned(lot[0], &wk.V16[size_t(n)], length);
             for (int k = n - 1; k >= 0; k--) {
-                if (k >= 8) { const size_t soon = size_t(wk.id[k - 8]) * P; __builtin_prefetch(&L.V[soon]); __builtin_prefetch(&L.V[soon + 8]); __builtin_prefetch(&L.at[soon]); }
-                const double* v = lane_row(L, size_t(wk.id[k])); const V8 mine = all(wk.group[k]);
-                for (int h = 0; h < 2; h++) {
-                    const V8 x = load(v + 8 * h), top = larger(one[h], x);
-                    store(&wk.V[size_t(k) * P + 8 * h], x);
-                    two[h] = who[h] == mine ? two[h] : x > one[h] ? one[h] : larger(two[h], x);
-                    who[h] = x > one[h] ? mine : who[h];
-                    one[h] = top;
-                    if (slots > 1) store(rest(1, k) + 8 * h, top);
-                    if (slots > 2) store(rest(2, k) + 8 * h, top + two[h]);
-                }
-                floats_above(v, lot[k % 16]);               // never too low
-                if (k % 16 == 0) put(k);
+                if (k >= 8) { const size_t soon = size_t(wk.id[k - 8]); __builtin_prefetch(&L.V[soon * P]); __builtin_prefetch(&U[soon * stride]); }
+                const double first = -wk.order[k].first; const F16 x = sixteen(lane_row(L, size_t(wk.id[k]), &first)); const I16 mine = wk.group[k] - I16{};
+                sixteen(&wk.V[size_t(k) * P]) = sixteen(lot[k % 16]) = x;
+                const I16 better = x > one;
+                two = who == mine ? two : better ? one : x > two ? x : two;
+                who = better ? mine : who; one = better ? x : one;
+                if (slots > 1) sixteen(rest(1, k)) = one;
+                if (slots > 2) sixteen(rest(2, k)) = sum_above(one, two);
+                if (k % 16 == 0) turned(lot[0], &wk.V16[size_t(k)], length);
+            }
+            sixteen(most_) = one;
+            for (int p = 0; p < P; p++) { first_part(p); if (n) scale(p); }
+            for (int level = LEVELS - 1, k = 0; level >= 0; level--) {                   // lane 0 is sorted, so a level of it ends somewhere
+                while (level && k < n && wk.V16[size_t(k)] >= from_[0] + float(level) * step_[0]) k++;
+                wk.ends[level] = level ? k : n;
             }
         }
-        alignas(64) static constexpr double zero[P] = {};
-        int order[P]; std::iota(order, order + P, 0);       // the lanes, with those that ruled something out most recently in front
-        // The first piece from `from` on that passes in every lane next to pieces worth `a`, or n. Nearly all the time goes here, so 16 at once
-        auto find = [&](const double* a, int from) -> int {
-            if ((++wk.beats & 0xfff) == 0 && out_of_time()) return n;
-            alignas(64) double lack[P]; alignas(64) float least[P]; const V8 bar = all(bar_now() - 1e-9);
-            for (int p = 0; p < P; p += 8) store(lack + p, bar - load(a + p));
-            floats_below(lack, least);
-            const float *V16 = wk.V16.data(), *tops = wk.tops.data();
-            unsigned in = 0xffffu << from % 16 & 0xffffu;
-            for (int g = from / 16 * 16;; g += 16, in = 0xffffu) {
-                for (; g < int(length); g += 16, in = 0xffffu)
-                    if (const unsigned low = below16(tops + g, least); !low) break;
-                    else if (low & 1) return n;             // sorted by lane 0: the rest are no better
-                if (g >= int(length)) return n;
-                for (int q = 0; q < P; q++) {
-                    const int p = order[q];
-                    if (in &= ~below16(V16 + size_t(p) * length + g, least[p]); in) continue;
-                    for (int i = q; i > 0; i--) order[i] = order[i - 1];
-                    order[0] = p; break;
+        int turn[P]; std::iota(turn, turn + P, 0); std::stable_sort(turn, turn + P, [&](int a, int b) { return wk.hits[a] > wk.hits[b]; });
+        for (int& x : wk.hits) x /= 2;
+        auto row_of = [&](int p, int level) -> const u64* {
+            u64* row = &wk.bits[size_t(p * LEVELS + level) * size_t(lots) * 8];
+            if (bool& made = wk.made[p * LEVELS + level]; !made) {
+                made = true;
+                const F16 least = (level ? from_[p] + float(level) * step_[p] : -HUGE_VALF) - F16{}; const float* v = &wk.V16[size_t(p) * length];
+                for (int w = 0; w < lots * 8; w++) {
+                    u64 x = 0;
+                    for (int q = 0; q < 4; q++) if (const int k = w * 64 + q * 16; k < n) x |= u64(~below(sixteen(v + k), least) & 0xffffu) << 16 * q;
+                    row[w] = x;
                 }
-                for (; in; in &= in - 1)
-                    if (const int k = g + std::countr_zero(in); k < n && passes(L, a, &wk.V[size_t(k) * P], zero, bar_now())) return k;
             }
+            return row;
+        };
+        // What is still missing in each lane, never rounded up
+        auto lack = [&] {
+            alignas(64) double x[P]; alignas(64) float least[P]; const V8 bar = all(bar_now() - 1e-9);
+            for (int p = 0; p < P; p += 8) store(x + p, bar - load(acc[depth] + p));
+            floats_below(x, least); return sixteen(least);
+        };
+        auto enough = [&](F16 x, F16 least) {
+            if (const unsigned bad = below(x, least)) { L.stamp[std::countr_zero(bad)] = L.now; return false; }
+            return true;
+        };
+        // The first piece from `from` on that is worth enough in every lane, or n. Nearly all the time goes here, so 512 at once
+        auto find = [&](F16 want, int from) -> int {
+            if ((++wk.beats & 0xfff) == 0 && out_of_time()) return n;
+            if (below(sixteen(most_), want)) return n;
+            const F16 lo = sixteen(from_), step = sixteen(step_), top = F16{} + float(LEVELS - 1);
+            F16 x = (want - lo) * sixteen(per_);
+            x = x > F16{} ? x : F16{}; x = x < top ? x : top;
+            I16 level = __builtin_convertvector(x, I16);
+            level = lo + __builtin_convertvector(level, F16) * step <= want ? level : level - 1;             // the division can be off by one
+            level = level > 0 && lo + __builtin_convertvector(level, F16) * step <= want ? level : I16{};    // 0: anything goes
+            const u64* row[P]; for (int q = 0; q < 8; q++) row[q] = row_of(turn[q], level[turn[q]]);
+            using U8 = u64 __attribute__((vector_size(64)));
+            auto part = [&](int q, int lot) { return *reinterpret_cast<const U8*>(row[q] + size_t(lot) * 8); };
+            const int end = (wk.ends[level[0]] + 511) / 512;
+            if (wk.beats % 64 == 0 && from / 512 < end) {   // now and then, look which lanes rule out the most
+                U8 in = part(0, from / 512); int q = 1;
+                while (q < P && any(in)) { if (q >= 8) row[q] = row_of(turn[q], level[turn[q]]); in &= part(q++, from / 512); }
+                if (!any(in)) wk.hits[turn[q - 1]]++;
+            }
+            int rows = 8;
+            for (int lot = from / 512; lot < end; lot++) {
+                U8 in = part(0, lot); for (int q = 1; q < 8; q++) in &= part(q, lot);
+                if (!any(in)) continue;
+                for (; rows < P; rows++) row[rows] = row_of(turn[rows], level[turn[rows]]);
+                for (int q = 8; q < P; q++) in &= part(q, lot);
+                if (!any(in)) continue;
+                for (int w = lot == from / 512 ? from % 512 / 64 : 0; w < 8; w++) {
+                    u64 left = in[w]; const int at = lot * 512 + w * 64;
+                    if (at < from) left &= ~u64(0) << (from - at);
+                    for (; left; left &= left - 1)
+                        if (const int k = at + std::countr_zero(left); k < n && enough(sixteen(&wk.V[size_t(k) * P]), want)) return k;
+                }
+            }
+            return n;
         };
         auto go = [&](auto&& self, int left, int from) -> void {
-            if (passes(L, acc[depth], zero, zero, bar_now()) && passes_rounded(L, nd, acc[depth])) {
+            alignas(64) static constexpr float none[P] = {};
+            if (passes(L, acc[depth], none, bar_now()) && passes_rounded(L, nd, acc[depth])) {
                 L.changed = 0; wk.leaf_runs++;
                 leaf(nd, wk);
                 for (u64 k = L.changed; k; k &= k - 1) column(std::countr_zero(k));
                 if (stop.load(std::memory_order_relaxed)) return;
             }
             if (!left) return;
-            auto use = [&](int k) {
-                const double* v = &wk.V[size_t(k) * P]; const int id = wk.id[k]; const Cand& c = cands[id];
-                bool clash = brief[id].typed && !compatible(nd, c);
-                for (int d = 0; d < depth; d++) clash |= brief[chosen[d]].group == wk.group[k];
-                if (clash) return;
+            auto clash = [&](int k) {                       // can't be worn with the others
+                for (int d = 0; d < depth; d++) if (brief[chosen[d]].group == wk.group[k]) return true;
+                return !compatible(nd, brief[wk.id[k]]);
+            };
+            auto use = [&](int k, int next) {               // next: where to go on for the rest
+                if (clash(k)) return;
+                const int id = wk.id[k];
                 alignas(64) double keep[MAXD]; std::copy(nd.base, nd.base + MAXD, keep);
                 uint32_t mag = nd.magics, sty = nd.styles; bool bm = nd.blank_magic, bs = nd.blank_style;
                 fix(nd, id); nd.left[B_REST]--;
-                for (int p = 0; p < P; p++) acc[depth + 1][p] = acc[depth][p] + v[p];
+                std::copy(acc[depth], acc[depth] + P, acc[depth + 1]); add_row(acc[depth + 1], &wk.V[size_t(k) * P]);
                 chosen[depth++] = id;
-                self(self, left - 1, k + 1);
+                self(self, left - 1, next);
                 depth--; nd.fixed--; nd.left[B_REST]++;
                 nd.magics = mag; nd.styles = sty; nd.blank_magic = bm; nd.blank_style = bs;
                 std::copy(keep, keep + MAXD, nd.base);
             };
+            F16 want = lack();
             if (left == 1) {
-                for (int k = from; (k = find(acc[depth], k)) < n; k++) { use(k); if (stop.load(std::memory_order_relaxed)) return; }
+                for (int k = from; (k = find(want, k)) < n; k++) { use(k, k + 1); if (stop.load(std::memory_order_relaxed)) return; want = lack(); }
                 return;
             }
             for (int k = from; k < n; k++) {
-                const double *v = &wk.V[size_t(k) * P], *after = rest(left - 1, k + 1);
-                double bar = bar_now();
-                if (acc[depth][0] + v[0] + after[0] < bar) return;                       // sorted by lane 0
-                if (!passes(L, acc[depth], v, after, bar)) { if ((++wk.beats & 0xffff) == 0 && out_of_time()) return; continue; }
-                if (left == 2) {                            // most of the time nothing goes with these two: then there is no need to set them up
-                    alignas(64) double both[P]; std::copy(acc[depth], acc[depth] + P, both); add_row(both, v);
-                    if (!passes(L, both, zero, zero, bar) && find(both, k + 1) == n) continue;
+                const F16 v = sixteen(&wk.V[size_t(k) * P]); int next = k + 1;
+                if (const unsigned bad = below(sum_above(v, sixteen(rest(left - 1, k + 1))), want)) {
+                    if (bad & 1) return;                    // sorted by lane 0
+                    L.stamp[std::countr_zero(bad)] = L.now;
+                    if ((++wk.beats & 0xffff) == 0 && out_of_time()) return;
+                    continue;
                 }
-                use(k);
+                if (left == 2)                              // most of the time nothing goes with these two: then there is no need to set them up
+                    if (const F16 last = gap_below(want, v); below(F16{}, last) && (clash(k) || (next = find(last, k + 1)) == n)) continue;
+                use(k, next);
                 if (stop.load(std::memory_order_relaxed)) return;
+                want = lack();
             }
         };
         go(go, slots, 0);
     }
 
     bool passes_all(const Node& nd, Worker& wk) const {     // for a complete set of pieces
-        Lanes& L = *wk.lanes; alignas(64) double a[P], none[P] = {};
+        Lanes& L = *wk.lanes; alignas(64) double a[P]; alignas(64) constexpr float none[P] = {};
         for (int p = 0; p < P; p++) {
             a[p] = dot(nd.base, L.ext[p], stride) + L.fixed[p];
             for (int i = 0; i < nd.fixed; i++) if (!nd.filled[i]) { const Cand& c = cands[nd.piece[i]]; a[p] += L.F[p]->value(c.bars, c.sockets, c.need); }
         }
-        return passes(L, a, none, none, bar_now()) && passes_rounded(L, nd, a);
+        return passes(L, a, none, bar_now()) && passes_rounded(L, nd, a);
     }
     /// Jewels can't make up for just any lack: the next total they can make is usually more, and the difference is lost. How much is that?
     double waste_of(int c, double have, double bar) const {
@@ -2387,7 +2671,7 @@ private:
         std::vector<int> list[BLOCKS]; int block[6], n = 0;
         for (size_t i = 0; i < cands.size(); i++) list[cands[i].block].push_back(int(i));
         for (int b = 0; b < BLOCKS; b++) {
-            std::sort(list[b].begin(), list[b].end(), [&](int a, int c) { const double x = lane_value(L, size_t(a), 0), y = lane_value(L, size_t(c), 0); return x != y ? x > y : a < c; });
+            std::sort(list[b].begin(), list[b].end(), [&](int a, int c) { const float x = *lane_row(L, size_t(a)), y = *lane_row(L, size_t(c)); return x != y ? x > y : a < c; });
             if (!list[b].empty()) for (int k = 0; k < slots_in[b]; k++) block[n++] = b;
         }
         auto pick = [&](int k) {                            // the first few are as likely as the many after them
@@ -2398,8 +2682,8 @@ private:
         auto build = [&](const int* id, Picked& nd) {         // false if these can't be worn together
             for (int k = 0; k < n; k++) {
                 if (id[k] < 0) continue;
-                const Cand& c = cands[id[k]];
-                if (c.block >= B_REST) for (int q = 0; q < k; q++) if (id[q] >= 0 && cands[id[q]].block >= B_REST && (cands[id[q]].name == c.name || (c.sub && cands[id[q]].sub == c.sub))) return false;
+                const Brief& c = brief[id[k]];
+                if (c.block >= B_REST) for (int q = 0; q < k; q++) if (id[q] >= 0 && brief[id[q]].block >= B_REST && brief[id[q]].group == c.group) return false;
                 if (!compatible(nd, c)) return false;
                 fix(nd, id[k]);
             }
@@ -2441,7 +2725,7 @@ private:
     // --------------------------------------------------------------- running it
     Worker fresh() const {
         Worker wk; wk.F = std::make_unique<Fills>(*this); wk.jv.assign(jewels.size(), 0);
-        wk.lanes = std::make_unique<Lanes>(); wk.lanes->V.assign(cands.size() * P, 0); wk.lanes->at.assign(cands.size() * P, 0);
+        wk.lanes = std::make_unique<Lanes>(); wk.lanes->V.assign(cands.size() * P, 0); wk.lanes->at.assign(cands.size(), 0);
         for (int p = 0; p < P; p++) set_lane(wk, p, root.ext);
         return wk;
     }
