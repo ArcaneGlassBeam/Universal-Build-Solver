@@ -262,6 +262,10 @@ static Problem make(const std::string& blob, uint64_t seed, int fixed_level) {
         auto some = [&](size_t n, int most_) { std::vector<int> v; for (int k = 0, c = pick(r, most_ + 1); k < c; k++) { int x = pick(r, std::min<int>(int(n), 4)); if (std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x); } return v; };
         if (chance(r, 0.3)) ask.magics = some(eng.magics.size(), 1);
         if (chance(r, 0.3)) ask.styles = some(eng.styles.size(), 1);
+        if (chance(z, 0.25)) {                              // two of one kind: no room for one of the other
+            const bool which = chance(z, 0.5); const int one = pick(z, 4);
+            (which ? ask.magics : ask.styles) = std::vector<int>{one, (one + 1 + pick(z, 3)) % 4}; (which ? ask.styles : ask.magics).reset();
+        }
     }
     if (chance(r, 0.15)) { int id = p.items[size_t(pick(r, int(p.items.size())))]; std::set<int> s; for (int i : p.items) if (eng.items[i].name_id == eng.items[id].name_id) s.insert(i); ask.force.push_back(s); }
     int zero = -1;                                          // the stat that can be brought to 0

@@ -577,6 +577,8 @@ private:
                 int own = it.type == ARCANIUM ? it.magic : it.style;
                 if (it.tmpl ? !mine->empty() : std::find(mine->begin(), mine->end(), own) == mine->end()) return false;
             }
+            const auto& other = it.type == ARCANIUM ? ask.styles : ask.magics;
+            if ((it.type == ARCANIUM || it.type == STRENGTH) && !mine && !it.tmpl && other && other->size() > 1) return false;       // no room for another ability
         }
         auto levels = eng.item_levels(it);
         if (levels.empty()) return false;
