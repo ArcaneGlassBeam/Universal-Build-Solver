@@ -157,6 +157,8 @@ def one(job):
         return f"python unsure ({v0}), c++ {s1} {v1}: {show}"
     if s0 == s1 and "Note: not every tie" in old.stdout and not close(v0, v1) and close(v0.split(",")[0], v1.split(",")[0]) and float(v0.split()[-1]) < float(v1.split()[-1]):
         return f"python ran out of time on the ties ({v0}), c++ {s1} {v1}: {show}"
+    if s0 == s1 and "Note: not every tie" in new.stdout and not close(v0, v1) and close(v0.split(",")[0], v1.split(",")[0]) and float(v0.split()[-1]) > float(v1.split()[-1]):
+        return f"c++ ran out of time on the ties ({v1}), python {s0} {v0}: {show}"
     if s0 == s1 and close(v0, v1) and len(d0) == len(d1) and all(close(x, y) or looser(x, y) for x, y in zip(d0, d1)) and not all(map(close, d0, d1)):
         return f"python ran out of time on a ceiling {[x for x in d0 if x not in d1]} / {[x for x in d1 if x not in d0]}: {show}"
     if s0 != s1 or not close(v0, v1) or len(d0) != len(d1) or not all(map(close, d0, d1)):

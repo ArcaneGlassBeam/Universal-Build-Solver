@@ -262,7 +262,7 @@ static Problem make(const std::string& blob, uint64_t seed, int fixed_level) {
         auto some = [&](size_t n, int most_) { std::vector<int> v; for (int k = 0, c = pick(r, most_ + 1); k < c; k++) { int x = pick(r, std::min<int>(int(n), 4)); if (std::find(v.begin(), v.end(), x) == v.end()) v.push_back(x); } return v; };
         if (chance(r, 0.3)) ask.magics = some(eng.magics.size(), 1);
         if (chance(r, 0.3)) ask.styles = some(eng.styles.size(), 1);
-        if (chance(z, 0.25)) {                              // two of one kind: no room for one of the other
+        if (chance(z, 0.25) && level >= 20) {               // two of one kind: no room for one of the other. No class can have two at level 5
             const bool which = chance(z, 0.5); const int one = pick(z, 4);
             (which ? ask.magics : ask.styles) = std::vector<int>{one, (one + 1 + pick(z, 3)) % 4}; (which ? ask.styles : ask.magics).reset();
         }
