@@ -304,9 +304,10 @@ struct Simplex {
     void start(int m_, int blocks, const double* rhs, double pool, const bool* must_) {
         m = m_; R = m + 1 + blocks;
         for (int i = 0; i < R; i++) { std::fill(inv[i], inv[i] + (R + 7) / 8 * 8, 0.0); inv[i][i] = 1; tag[i] = -1; y[i] = 0; must[i] = false; }
+        const double ease = 1 - 1e-6;                       // which of several equally good prices come out: those that are also best for rules a touch easier
         for (int c = 0; c < m; c++) {
-            if (rhs[c] <= 0) { inv[c][c] = -1; x[c] = -rhs[c]; }
-            else { x[c] = rhs[c]; y[c] = -BIG; }
+            if (rhs[c] <= 0) { inv[c][c] = -1; x[c] = -rhs[c] * ease; }
+            else { x[c] = rhs[c] * ease; y[c] = -BIG; }
         }
         x[m] = pool;
         for (int b = 0; b < blocks; b++) { x[m + 1 + b] = 1; if ((must[m + 1 + b] = must_[b])) y[m + 1 + b] = -BIG; }
@@ -470,6 +471,29 @@ private:
     int regular = 0;                                        // so many jewels are for all pieces. The rest are weaker ones that only odd pieces can need
     std::vector<Jewel> jewels; Table JU, JX;                // JU: each jewel as goal, rules, 0. JX: its stats
     std::vector<int> masks_used; int most_picky = 0;
+    /// Some jewels, eight side by side, one row after the other: for the value of each at some prices.
+    struct Tall {
+        std::vector<int> id; Table row;
+        void set(const Search& S, const std::vector<int>& list) {
+            id = list; const size_t rows_ = size_t(S.m) + 1; row.assign((id.size() + 7) / 8 * 8 * rows_, -1e30);
+            for (size_t k = 0; k < id.size(); k++) for (size_t c = 0; c < rows_; c++) row[(k / 8 * rows_ + c) * 8 + k % 8] = S.JU[size_t(id[k]) * S.stride + c];
+            for (size_t k = id.size(); k % 8; k++) for (size_t c = 1; c < rows_; c++) row[(k / 8 * rows_ + c) * 8 + k % 8] = 0;
+        }
+        template <class Look> [[gnu::always_inline]] void each(int m, const double* ext, Look look) const {
+            const double* at = row.data();
+            for (size_t k = 0; k < id.size(); k += 8) {
+                V8 s = load(at) * all(ext[0]); at += 8;
+                for (int c = 1; c <= m; c++, at += 8) s = madd(load(at), all(ext[c]), s);
+                look(k, s);
+            }
+        }
+        void values(int m, const double* ext, double* jv) const { each(m, ext, [&](size_t k, V8 s) { for (size_t q = 0; q < 8 && k + q < id.size(); q++) jv[id[k + q]] = s[q]; }); }
+        int best(int m, const double* ext, double& most) const {
+            size_t at = size_t(-1); V8 high = all(most);
+            each(m, ext, [&](size_t k, V8 s) { if (unsigned up = below(high, s)) { for (; up; up &= up - 1) { int q = std::countr_zero(up); if (s[q] > most) { most = s[q]; at = k + size_t(q); } } high = all(most); } });
+            return at == size_t(-1) ? -1 : id[at];
+        }
+    } tall_core, tall_all;
     std::vector<int> jcore;                                 // the pool without jewels that never beat another, noise aside
     std::vector<int> jwide;                                 // the same for the pool and what picky pieces can use
     /// What jewels can add up to in a row, in steps of `1 / per`. next[k]: the least of those that is at least k. After the table: anything.
@@ -973,7 +997,8 @@ private:
                 for (int c = 0; c < m; c++) ext[1 + c] = std::max(0.0, -lp.y[c]);
                 for (int k = m + 1; k < D; k++) ext[k] = 0;
                 int top = -1; double most = 0;
-                for (int j : list) { double v = jv[j] = dot(&JU[size_t(j) * stride], ext, stride); if (v > most) { most = v; top = j; } }
+                if (&list == &jcore && tall_core.id.size()) top = tall_core.best(m, ext, most);
+                else for (int j : list) { double v = jv[j] = dot(&JU[size_t(j) * stride], ext, stride); if (v > most) { most = v; top = j; } }
                 socket = std::max(most, lp.y[m]);
                 if (top < 0 || !(most - lp.y[m] > tol)) {   // then what helped in similar cases
                     ext[m + 1] = socket;
@@ -994,7 +1019,7 @@ private:
             ext[m + 1] = socket;
             weights(ext, w); price_edges(ext, w);
             if (fills) {
-                if (&list != &jall) for (int j : jall) jv[j] = dot(&JU[size_t(j) * stride], ext, stride);
+                if (&list != &jall) tall_all.values(m, ext, jv);
                 F.reset(jall, jv);
             }
             price(ext, w, F, vals);
@@ -1167,7 +1192,7 @@ private:
             make_halves(loose, few, harmful(few, maxima)); lose_halves(loose);
         }
         jcore = outclass_halves(jpool, 0); thin_plainly(jcore, 0);
-        jwide = jcore;
+        jwide = jcore; tall_core.set(*this, jcore); tall_all.set(*this, jall);
         if (both.size() != jpool.size()) { jwide = outclass_halves(both, 0); thin_plainly(jwide, 0); }
         make_halves(core, jwide, harmful(jwide, 0)); lose_halves(core);
         stand_in.assign(jewels.size(), {-1, -1}); empty_half = -1; listable = !real && core.n <= 64;
@@ -1696,7 +1721,7 @@ private:
         if (!open) { leaf(nd, wk); return; }
         const bool known = std::equal(bd.ext, bd.ext + D, wk.worth_ext);                 // the best prices were the last ones: then all of this has been worked out
         if (ask.atlantean() && !(known && wk.worth_fills)) {
-            for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], bd.ext, stride);
+            tall_all.values(m, bd.ext, wk.jv.data());
             wk.F->reset(jall, wk.jv.data());
         }
 
@@ -1853,7 +1878,7 @@ private:
         L.fixed[p] += noise_at(ext);
         if (ask.atlantean()) {
             if (!L.F[p]) L.F[p] = std::make_unique<Fills>(*this);
-            for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], ext, stride);
+            tall_all.values(m, ext, wk.jv.data());
             L.F[p]->reset(jall, wk.jv.data());
         }
         if (++L.clock == 0) { std::fill(L.at.begin(), L.at.end(), 0u); std::fill(L.news, L.news + P, 1u); L.clock = 1; }
@@ -2580,7 +2605,7 @@ private:
     /// if one of them works, the bar goes up and most of the others are never looked at.
     void fill_slots(Node& nd, Worker& wk, const Bound& bd, int lane, bool listed) {
         if (picky_sockets(nd)) {
-            for (int j : jall) wk.jv[j] = dot(&JU[size_t(j) * stride], bd.ext, stride);
+            tall_all.values(m, bd.ext, wk.jv.data());
             wk.F->reset(jall, wk.jv.data());
         }
         for (double room = 0.4;; room *= 2.5) {
@@ -2888,9 +2913,9 @@ struct Search::Hunt {
             hire(main.threads / 2);
             for (const auto start = Clock::now(); !side->out_of_time();) {
                 go(main.helpers);
-                std::lock_guard l(main.lock);               // nothing better for a while? Then most of them can help with the proof
+                std::lock_guard l(main.lock);               // nothing better for a while? Then all of them can help with the proof
                 const auto now = Clock::now();
-                if (main.found && now - better.load() > std::chrono::seconds(3) + (better.load() - start) / 2) main.helpers = 1, main.wake.notify_all();
+                if (main.found && now - better.load() > std::chrono::seconds(3) + (better.load() - start) / 2) { main.helpers = 0; main.wake.notify_all(); return; }
             }
         });
     }

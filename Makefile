@@ -1,7 +1,7 @@
 # make            build ./ao_solver for this computer
 # make test       run 19 searches with known answers, then 30 seconds of random problems against brute force and 10 of the swap rule
 CXX ?= g++
-CXXFLAGS ?= -O3 -march=native -mprefer-vector-width=512
+CXXFLAGS ?= -O3 -march=native -mprefer-vector-width=512 -fno-math-errno -fno-trapping-math
 # -ffp-contract=off: the stat math has to round exactly like the site's, so the compiler may not merge steps
 override CXXFLAGS += -std=c++23 -ffp-contract=off -Wall -Wextra -Wno-psabi
 HEADERS = search.hpp engine.hpp verify.hpp
