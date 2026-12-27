@@ -95,7 +95,7 @@ Trying every build is out of the question. In the default search there are about
 2. **Sieve.** At those prices, every piece has a known cost. Pieces that would push the ceiling below the target cannot be in the answer, and neither can pieces that are never better than others.
 3. **Branch.** Fix the chest, find new prices, sieve again, then do the same for legs, shield and accessories. Accessories are compared at 16 sets of prices, up to 512 pieces at a time. One set of prices that rules a choice out is enough.
 4. **Jewels.** For each set of pieces that is left, count which jewels could meet the rules, then place them slot by slot with the site's own rounding.
-5. **Hunt.** If that takes longer than a quarter of a second, half the threads start looking for good builds by simulated annealing. That proves nothing, but it gives an answer within seconds and the proof something to beat.
+5. **Hunt.** If that takes longer than a quarter of a second, half the threads start looking for good builds by simulated annealing. That proves nothing, but it yields an answer within seconds and gives the proof a value to beat.
 
 The rest of this section describes each step in detail. Links on function names lead to the exact lines, in [`search.hpp`](search.hpp) unless stated otherwise. A table at the end lists the counterparts in [the Python version](python/ao_bounty_solver.py).
 
@@ -105,7 +105,7 @@ The rest of this section describes each step in detail. Links on function names 
 
 **Rules.** Each rule has the form $r_i(x) \ge b_i$, where $r_i$ is linear in the displayed stats of the build $x$. A maximum is a rule with the signs reversed. Limits on EP, drawback and insanity take the same form ([`prepare`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L534-L570)).
 
-**Pieces.** A piece is an item together with its level, modifier and enchant. The default search has 582,274 of them, and the long example has 2,030,865. Each piece is stored as a vector: what it adds to the goal, what it adds to each rule, and its number of sockets ([`vector_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L862-L869)). Jewels are vectors of the same kind. Stats grow with the level, so lower levels are dropped at the start unless some rule rewards less of a stat or the item lowers one ([`make_variants`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L634-L698)). That leaves 87,495 pieces in the default search and about 890,000 in the long example, where every outcome of Atlantean counts separately (see below).
+**Pieces.** A piece is an item together with its level, modifier and enchant. The default search has 582,274 of them, and the long example has 2,030,865. Each piece is stored as a vector: what it adds to the goal, what it adds to each rule, and its number of sockets ([`vector_of`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L862-L869)). Jewels are vectors of the same kind. Stats grow with the level, so lower levels are dropped at the start unless some rule rewards less of a stat or the item lowers one ([`make_variants`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L634-L698)). That leaves 87,495 pieces in the default search and about 904,000 in the long example, where every outcome of Atlantean counts separately (see below).
 
 Not everything in the game adds up linearly. Each exception below is either computed exactly or replaced by something at least as favorable to the build, so that a ceiling in the model is also a ceiling on the site:
 
@@ -142,7 +142,7 @@ What remains is thinned by dominance ([`thin_pieces`](https://github.com/ArcaneG
 | Pieces left | All | Target = ceiling | Target = one step above the answer |
 |---|---|---|---|
 | Default search | 582,274 | 67 (at 101.7 Power) | 114 (at 101.4) |
-| The long example | 2,030,865 | 19 (at 156.3 Power) | 68,985 (at 144.7) |
+| The long example | 2,030,865 | 19 (at 156.3 Power) | 67,118 (at 144.7) |
 
 The table also shows why the long example is hard. Its answer lies 11.7 Power below the first ceiling, against 0.4 in the default search, so far more pieces stay within reach of the target.
 
@@ -204,7 +204,7 @@ The naive approach to this combinatorics problem would simply be a proof by exha
 | Default search | $2.6 \times 10^{81}$ | $1.2 \times 10^{51}$ |
 | The long example above | $2.6 \times 10^{85}$ | $1.3 \times 10^{55}$ |
 
-The observable universe has roughly $10^{80}$ atoms. At a billion builds a second, the default search would take $8 \times 10^{64}$ years, and the universe is $1.4 \times 10^{10}$ years old. Even the smallest number in the table takes $4 \times 10^{34}$ years. ([`tests/count.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/count.cpp#L15-L52) does the counting, and a separate count in Python agrees. For the long example it ignores that some class gear cannot be worn together, so that count is slightly too high.)
+The observable universe has roughly $10^{80}$ atoms. At a billion builds a second, the default search would take $8 \times 10^{64}$ years, and the universe is $1.4 \times 10^{10}$ years old. Even the smallest number in the table would take $4 \times 10^{34}$ years. ([`tests/count.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/count.cpp#L15-L52) does the counting, and a separate count in Python agrees. For the long example it ignores that some class gear cannot be worn together, so that count is slightly too high.)
 
 ### What it does instead
 
@@ -220,7 +220,7 @@ $$g(x) \le U(\lambda) = \max_{\text{chest}} v + \max_{\text{legs}} v + \max_{\te
 
 with one more maximum if shields are allowed. Working out $U(\lambda)$ takes one pass over the pieces, not over their combinations. This is weak duality, and the method is known as Lagrangian relaxation. A linear program looks for the prices that make $U(\lambda)$ small, but the proof does not depend on it. The solver computes $U(\lambda)$ from the prices itself, and inequality (4) holds for all $\lambda \ge 0$. Bad prices give a useless ceiling, never a false one.
 
-**A real one.** The default search asks for the most Power with Defense ≥ 1000, Dexterity ≥ 200, Size ≥ 200 and EP > 1100. Let a point of Defense be worth 0.0993 Power, Dexterity and Size 0.303 each, and EP 0.0346. At these prices, jewels included,
+**A numerical example.** The default search asks for the most Power with Defense ≥ 1000, Dexterity ≥ 200, Size ≥ 200 and EP > 1100. Let a point of Defense be worth 0.0993 Power, Dexterity and Size 0.303 each, and EP 0.0346. At these prices, jewels included,
 
 - no chest piece is worth more than 81.81, and no leg piece more than 69.41,
 - the best amulet is worth 70.60, and no other accessory more than 69.41.
@@ -251,19 +251,22 @@ In a mathematician's terms: the lemmas above are proved, and the case analysis i
 | First Contact Iteration | Python, not universal: one bounty, the most Power under four rules. In `python/` | cannot do most of them; 17 s for the first | cannot do it |
 | Gambit's Iteration | Python: any goal and any rules. In `python/` | 44 min | 12 min: 63.6 Power, no proof |
 | Glass' Iteration | C++: a rewrite with its own search instead of general solvers | 2.3 s | 1 min 43 s |
-| Glass' Segmented Iteration | C++, checked against the compiler's assembly: the current version | 1.8 s | about 16 s |
+| Glass' Segmented Iteration | C++, checked against the compiler's assembly | 1.9 s | about 40 s |
+| Syme's Iteration | C++ with a faster search and four mistakes corrected: the current and final version | 1.8 s | about 16 s |
 
 **First Contact Iteration.** It handed the whole problem to general solvers: HiGHS for the ceiling and for the shortlist of pieces, CP-SAT for the build. The target started at the ceiling and dropped until CP-SAT found a build that reached it. That was enough to prove a best build for one bounty in 17 seconds. [`python/first_contact.py`](python/first_contact.py) contains the original code, with only a note and the file name in its description changed. It predates the correction for shields, so its ceiling for "shields allowed", 150.02 Power instead of 142.16, still counts a jewel socket in the shield.
 
 **Gambit's Iteration.** Eight features made it work for any rules: player levels, EP as a goal, class gear and shields, insanity, maximums, forced and banned items, weighted goals and lower jewel tiers. HiGHS finds the prices, SCIP the ceiling in whole numbers, and CP-SAT the build. It remains in the repository because it searches with other software than the C++ versions, which makes it a good check.
 
-**Glass' Iteration.** Nearly all of Python's time went to the general solvers, so a plain translation would have gained little. This version has its own search, the one described above, which knows what a build looks like.
+**Glass' Iteration.** Nearly all of Python's time went to the general solvers, so a plain translation would have gained little. This version has its own search, which knows what a build looks like. It is the one described above, without what the two later versions changed.
 
-**Glass' Segmented Iteration.** The first session on it brought no new ideas about builds, only about processors, and took the long example from 1 min 43 s to about 40 s. The [second session](#second-session) changed the search as well.
+**Glass' Segmented Iteration.** The [first session](#finding-the-time) of optimization brought no new ideas about builds, only about processors, and took the long example from 1 min 43 s to about 40 s.
 
-Times are for the laptop above, with nothing else running. The long example takes 12 to 17 seconds, depending on how warm the laptop is. Python stops searching after 10 minutes unless told otherwise. The answers are those under the corrected [rule for shields](#what-it-rests-on), and the C++ versions, the long example and all searches with `--shields` were timed after that correction.
+**Syme's Iteration.** The [second session](#second-session) changed the search as well. Bitmaps find the last accessory, mirrored pairs of pieces are left out, and the choice among equally good prices is fixed. The long example went from about 40 s to about 16 s. The checks of that session also found [four mistakes](#checks) in the C++ version before it, which are corrected in this one.
 
-| Search | Gambit's Iteration (Python) | Glass' Segmented Iteration (C++) |
+Times are for the laptop above, with nothing else running. With Syme's Iteration the long example takes 12 to 17 seconds, depending on how warm the laptop is. Python stops searching after 10 minutes unless told otherwise. The answers are those under the corrected [rule for shields](#what-it-rests-on), and the C++ versions, the long example and all searches with `--shields` were timed after that correction.
+
+| Search | Gambit's Iteration (Python) | Syme's Iteration (C++) |
 |---|---|---|
 | (no options) | 28 s | 50 ms |
 | `--warded` | 20 s | 51 ms |
@@ -288,7 +291,7 @@ Times are for the laptop above, with nothing else running. The long example take
 
 ## Optimization sessions
 
-Gambit's Iteration had gotten all builds correct, but took an extremely long time to search for builds that had lots of parameters, such as aledeph's bounty above. The goal then was to make the solver as fast as possible, up to and including assembly.
+Gambit's Iteration had gotten all builds correct, as far as was known then, but took an extremely long time to search for builds that had lots of parameters, such as aledeph's bounty above. The goal then was to make the solver as fast as possible, up to and including assembly.
 
 ### Rewriting
 
@@ -298,7 +301,7 @@ The gain comes from structure that a general solver has no way to know. The prog
 
 ### Finding the time
 
-This section and the next two describe the first session, and their links lead to the code of that time. The binary then had about 139,000 instructions. To see which of them the time goes to, a sampling profiler recorded the program counter after every millisecond of CPU time. The long example gives 136,788 samples:
+This section and the next three describe the first session, which led to Glass' Segmented Iteration, and their links lead to the code of that time. The binary then had about 139,000 instructions. To see which of them the time goes to, a sampling profiler recorded the program counter after every millisecond of CPU time. The long example gives 136,788 samples:
 
 | Function | Task | Share of CPU time |
 |---|---|---|
@@ -377,7 +380,7 @@ These percentages were measured on the long example before the rule for shields 
 
 ### Second session
 
-The profile above shows where the time went after the first session: to the last accessory, and to the prices of each case. The second session tried about a dozen further ideas on both, most of them changes to the search and not to its instructions. These were kept:
+The profile above shows where the time went after the first session: to the last accessory, and to the prices of each case. The second session, which led to Syme's Iteration, tried about a dozen further ideas on both, most of them changes to the search and not to its instructions. These were kept:
 
 | Change | Effect |
 |---|---|
@@ -394,7 +397,7 @@ The profile above shows where the time went after the first session: to the last
 
 The first six rows give the time of the final round of the long example on eight threads, each compared with the version before it. The others were measured on parts of several long searches.
 
-**Equally good prices.** Late in the session the results stopped making sense: a faster way to price the jewels, which computes the same numbers, made the proof 12% longer. Many of the linear programs have several optimal solutions, and the last bit of a rounding error decided which of them came out. All of them give the same ceiling for the case itself, but they differ in how much they rule out further down. On the most expensive parts of the search, the amount of work varied by a factor of up to two. A comparison of two versions could therefore show a gain or a loss of 10% that had nothing to do with the change. Lowering every need by a millionth inside the simplex method removes the ambiguity. Any factor between $10^{-9}$ and $10^{-2}$ has the same effect, and raising the needs instead makes the proof longer. Together with the table for the jewels, this took the proof of the long example from 312 to 257 billion instructions. It also made versions comparable again.
+**Equally good prices.** Late in the session the measurements contradicted each other: a faster way to price the jewels, which computes the same numbers, made the proof 12% longer. Many of the linear programs have several optimal solutions, and the last bit of a rounding error decided which of them came out. All of them give the same ceiling for the case itself, but they differ in how much they rule out further down. On the most expensive parts of the search, the amount of work varied by a factor of up to two. A comparison of two versions could therefore show a gain or a loss of 10% that had nothing to do with the change. Lowering every need by a millionth inside the simplex method removes the ambiguity. Any factor between $10^{-9}$ and $10^{-2}$ has the same effect, and raising the needs instead makes the proof longer. Together with the table for the jewels, this took the proof of the long example from 312 to 257 billion instructions. It also made versions comparable again.
 
 **The assembly of the new loop.** The compiler's output for the new [`find`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2059-L2092) is in [`docs/assembly/find.s`](docs/assembly/find.s). Its innermost loop combines the bitmaps of the first eight lanes for 512 accessories:
 
@@ -422,7 +425,7 @@ The first six rows give the time of the final round of the long example on eight
     jne .L12
 ```
 
-The C++ code has seven ordinary ANDs. The compiler merged six of them into three `vpternlogq`, which combine three rows each. The [loop of the first session](#assembly) needs 13 instructions to rule out 16 accessories, and this one 20 for 512. What is left to improve by hand are four loads of addresses that did not fit into registers, which matter little next to the loads of the rows. The loop was therefore not rewritten in assembly.
+The C++ code has seven ordinary ANDs. The compiler merged six of them into three `vpternlogq`, which combine three rows each. The [loop of the first session](#assembly) needs 13 instructions to rule out 16 accessories, and this one 20 for 512 if the first eight lanes are enough. What is left to improve by hand is four loads of addresses that did not fit into registers, which matter little next to the loads of the rows. The loop was therefore not rewritten in assembly.
 
 These ideas did not help, or not enough to be kept:
 
@@ -441,7 +444,7 @@ These ideas did not help, or not enough to be kept:
 
 ### Checks
 
-A fast wrong answer is worthless, so every version went through brute force on thousands of small random problems ([`tests/fuzz.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/fuzz.cpp#L19-L180)). That caught two mistakes that no ordinary search had shown. In the first, a rounding slip could let a slightly worse build win a tie on EP. The second was older and worse: the site stops counting warding at 6 and insanity at 5, and the sieve did not, so it could throw out the best build of a set with a lot of warding. The brute-force test now makes plenty of those. The old code gets 39 of about 840 wrong, the current one none.
+A fast wrong answer is worthless, so every version went through brute force on thousands of small random problems ([`tests/fuzz.cpp`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/fuzz.cpp#L19-L180)). That caught two mistakes that no ordinary search had shown. In the first, a rounding slip could let a slightly worse build win a tie on EP. The second was older and worse: the site stops counting warding at 6 and insanity at 5, and the sieve did not, so it could throw out the best build of a set with a lot of warding. The brute-force test now makes plenty of those. The code from before the correction gets 39 of about 840 wrong, the corrected one none.
 
 Neither the brute force nor the Python version could have caught the jewels in shields, because all of them read the same data. That mistake was found by a person reading a build. After the correction, 14 of the 19 test searches have a different answer, namely those where shields are allowed or priced, and all checks were repeated. Brute force confirmed 4,581 answers and refuted none. Of 20 random searches on the full item list, Python and C++ agree completely on 14. In the other six Python's result is weaker, with a higher ceiling or no proof within its minute, and none contradicts the C++ version.
 
@@ -455,18 +458,18 @@ A longer run of three and a half hours then looked for false proofs in particula
 | 56 new random searches with both the C++ and the Python version | 42 agree completely. In the other 14 Python never found a better build |
 | HiGHS, a general solver for integer programs, asked for anything better than the C++ answer | 38 answers confirmed, 18 undecided after 2 to 8 minutes, none refuted |
 
-The run did reveal two gaps in the output, which are closed. Neither version said so when the time ran out before all ties on EP were checked, or before a ceiling under "Drop one rule" was final. And with a minimum for EP above its maximum, the C++ version searched until its time ran out, where it now reports at once that no build exists.
+The run did reveal two gaps in the output, which are closed. First, neither version said so when the time ran out before all ties on EP were checked, or before a ceiling under "Drop one rule" was final. Second, with a minimum for EP above its maximum, the C++ version searched until its time ran out. It now reports at once that no build exists.
 
 The tests were repeated after the threads began to share a list, with 14,280 further brute-force answers and none wrong. That round found a mistake in the Python version. Under a maximum on a stat, it could miss the build with the most EP among those with the same goal, without saying so. The goal itself and its proof were not affected. Of 41 searches designed to trigger the mistake, one did, by 63 EP. With the [correction](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/b4084bbdb205/python/ao_bounty_solver.py#L1191-L1195) none does.
 
-The second session tightened these checks and found four mistakes in the C++ version published before it. Three of them could make it call a build proven although a better one exists:
+The second session tightened these checks and found four mistakes in the C++ version published before it, Glass' Segmented Iteration. Three of them could make it call a build proven although a better one exists:
 
 - **A goal that goes up in the meantime.** The ceiling for a set of pieces is rounded for the goal known at that moment, and the ways to fill its slots may waste what the ceiling leaves above that goal. If another thread found a build in between, the allowance was measured from the new goal, although the ceiling still contained the rounding for the old one. Good builds could then be dropped. `--insanity 4 --goal Power --level 160 --min Resistance=74 Range=78 Defense=354 --shields` gave 279.6 Power as proven in 7 of 60 runs, and 280.1 in the others. The allowance is now [measured from the goal that was used for rounding](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2639), and all of 320 runs give 280.1. The brute-force test had missed this because it depends on the timing of the threads. It now repeats every search with a goal that [goes up at the critical moment](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/fuzz.cpp#L414), and with that finds the old mistake within half a minute.
 - **The price of open sockets.** While slots are filled one by one, the solver checks whether the remaining ones can still make up for what is missing. The sockets of Atlantean pieces were priced by the best jewel that ordinary pieces can use. If the pieces are all Atlantean, there may be no such jewel in play, and the price was 0. They now have [a price of their own](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L2748-L2749).
 - **Negative stats of Atlantean pieces.** A negative stat counts as missing if the jewels bring it to exactly 0. Neither the C++ nor the Python version knew that. Of 1,424 random searches on the full item list that allow insanity, it changed the answer to four. All four better builds were entered on the site, which gives the same stats. The largest difference was 748.2 instead of 739.2 Dexterity, for `--insanity 4 --goal Dexterity --min Haste=74 Size=186 Regeneration=34 --class-gear --shields`.
 - **Two magics or two styles.** With both named, as in `--magic ice light`, a ceiling under "Drop one rule" could assume gear for a third ability, or the search could end with an error. Proven builds were not affected.
 
-The time limit had a flaw as well. If a better build turned up in the last moment, the older one could be printed. This never concerned a proven answer.
+The time limit had a flaw as well. If a better build turned up at the last moment, the older one could be printed. This never concerned a proven answer.
 
 | Check on the corrected version | Result |
 |---|---|
@@ -475,7 +478,7 @@ The time limit had a flaw as well. If a better build turned up in the last momen
 | The same with very low limits, so that the parts for large problems are used ([`TINY`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/tests/fuzz.cpp#L387)) | 3,098 answers right, none wrong |
 | The same without AVX-512 | 3,198 answers right, none wrong |
 | Mirrored pairs that the search leaves out, compared for every set of jewels with the site's arithmetic ([`tests/swaps.cpp`](tests/swaps.cpp)) | 122,551 exchanges, none wrong |
-| Seven mistakes planted on purpose, three in the exchange rule and four in the handling of the limits | All found. Brute force alone found five, the other two only `tests/swaps.cpp` |
+| Seven mistakes planted on purpose, three in the exchange rule and four in the handling of the limits | All found. Brute force alone found five, and only `tests/swaps.cpp` found the other two |
 | Random searches on the full item list with the C++ and the Python version | 30 the same, none different. On 10 more Python ran out of time, with no better build than the C++ version |
 
 ## Files
@@ -488,7 +491,7 @@ The time limit had a flaw as well. If a better build turned up in the last momen
 | `verify.hpp` | Checks the formulas against builds scored by the site itself |
 | `python/first_contact.py` | First Contact Iteration, kept for the record. Needs `pip install numpy scipy ortools` |
 | `python/ao_bounty_solver.py` | Gambit's Iteration. Needs `pip install numpy scipy ortools` |
-| `docs/assembly/` | The compiler's assembly for the hottest function, the script that prints it, and the hand-written version it was compared with |
+| `docs/assembly/` | The compiler's assembly for the hottest function, the script that prints it, and a hand-written version of its predecessor |
 | `tests/` | See below. `tests/swaps.cpp` checks the rule for mirrored pairs. `tests/count.cpp` counts the builds for the section on proof |
 
 ## Tests
