@@ -147,6 +147,7 @@ def readSite (file : Bytes) (level : Nat) : Except String (Site × Json) := do
   let m ← Json.parse meta_
   let c ← Json.at m ["constants"]
   let r ← Json.at m ["calculationRules"]
+  let b ← Json.at c ["buildClassification"]
   let perStat (j : Json) : Except String Stats := do
     let l ← (← Json.pairs j).mapM fun (name, x) => do return (← statNamed name, rnd (decimal (← x.getNum?)))
     return StatList.get l
@@ -156,6 +157,12 @@ def readSite (file : Bytes) (level : Nat) : Except String (Site × Json) := do
   let factions ← (← Json.list m ["factionModifiers"]).mapM readModifier
   let gems ← Json.at m ["gems"]
   let gemList ← ((← Json.list gems ["rare"]) ++ (← Json.list gems ["mystic"])).mapM (readGem gems)
+  let ids (l : Array Json) : Except String (Array String) := l.mapM (Json.text · ["id"])
+  let magics ← ids (← Json.list m ["magics"])
+  let styles ← ids (← Json.list m ["fightingStyles"])
+  let truthy (j : Json) (key : String) : Bool := match Json.maybe j key with | none | some (.bool false) => false | some x => x != 0 && x != ""
+  let awakenings ← (← Json.pairs (← Json.at m ["awakenings"])).mapM fun (name, x) =>
+    pure (Awakening.mk name (truthy x "secondMagic") (truthy x "secondFightingStyle") (truthy x "forgetMagic") (truthy x "forgetMelee"))
   let atlantean ← indexOf "Atlantean" modifiers (·.name == "Atlantean")
   let some atl := modifierList[atlantean]? | throw "Atlantean"
   let order (l : Array Json) : Except String (List Stat) := l.toList.mapM fun s => do statNamed (← s.getStr?)
@@ -194,7 +201,7 @@ def readSite (file : Bytes) (level : Nat) : Except String (Site × Json) := do
       minLevel := ← entry "level" minLevels (bits 9 4), maxLevel := ← entry "level" maxLevels (bits 13 5)
       modifiers := (List.range modifiers.size).filter fun k => modifiers[k]?.any (allowed.contains ·.name)
       factions := (List.range factions.size).filter fun k => factions[k]?.any (allowed.contains ·.name)
-      stats := ← entry "stats" statSets (bits 21 9), bonus := none, imbue := none, template := bits 30 2 ≠ 0, flat := [] }
+      stats := ← entry "stats" statSets (bits 21 9), bonus := none, imbue := none, template := bits 30 2 ≠ 0, magic := none, style := none, flat := [] }
   let extra : Reader (Array (Nat × (Item → Item) × Option String)) := do
     let mut out := #[]
     while (← get) < extras.size do
@@ -210,8 +217,14 @@ def readSite (file : Bytes) (level : Nat) : Except String (Site × Json) := do
       if has 1 then
         let s ← text
         if s ≠ "" then base := some s
-      if has 2 then let _ ← text
-      if has 3 then let _ ← text
+      if has 2 then
+        let k ← liftM (indexOf "a magic" magics (· == (← text)))
+        let old := change
+        change := fun it => { old it with magic := some k }
+      if has 3 then
+        let k ← liftM (indexOf "a fighting style" styles (· == (← text)))
+        let old := change
+        change := fun it => { old it with style := some k }
       if has 4 then let _ ← text
       if has 5 then let _ ← double
       if has 6 then let _ ← double
@@ -256,6 +269,11 @@ def readSite (file : Bytes) (level : Nat) : Except String (Site × Json) := do
     capWarding := ← Json.nat c ["caps", "warding"], capInsanity := ← Json.nat c ["caps", "insanity"]
     epWeight := fun s => if s = Stat.power then 1 / powerDivisor else if s = Stat.defense then 1 / defenseDivisor
       else if s = Stat.warding then wardingWeight * step else if s = Stat.insanity then -(insanityWeight * step)
-      else if s = Stat.drawback then -(drawbackWeight * step) else 1 }, m)
+      else if s = Stat.drawback then -(drawbackWeight * step) else 1
+    magics, styles, awakenings, pointsPerLevel := ← Json.nat c ["statPointsPerLevel"]
+    savantLow := ← Json.double b ["savantMinRatio"], savantHigh := ← Json.double b ["savantMaxRatio"], hybrid := ← Json.double b ["hybridRatio"]
+    pure := ← Json.double b ["pureRatio"], dominant := ← Json.double b ["dominantRatio"], subRatio := ← Json.double b ["subRatio"]
+    spiritRatio := ← Json.double c ["spiritArmor", "ratioMultiplier"], spiritMin := ← Json.double c ["spiritArmor", "minScale"]
+    spiritMax := ← Json.double c ["spiritArmor", "maxScale"] }, m)
 
 end BuildProof

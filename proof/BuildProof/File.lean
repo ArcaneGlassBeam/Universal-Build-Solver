@@ -10,13 +10,12 @@ accepted, in words.
 
 namespace BuildProof
 
-/-- What comes before the prices: the question and the answer. -/
+/-- What comes before the prices: the question and the claim. -/
 structure Header where
   version : String
   level : Nat
   ask : Ask
-  best : Rat
-  build : Build
+  claim : Claim
 
 abbrev Words := StateT Nat (ReaderT ByteArray (Except String))
 
@@ -33,14 +32,26 @@ partial def word : Words String := do
   | some s => return s
   | none => throw "the certificate is damaged"
 
+/-- Is there nothing left but spaces? -/
+partial def finished (bytes : ByteArray) (k : Nat) : Bool := if h : k < bytes.size then bytes[k] ≤ 32 && finished bytes (k + 1) else true
+
 def expect (s : String) : Words Unit := do
   let w ← word
   if w ≠ s then throw s!"expected {s}, not {w}"
-def int : Words Int := do
-  let w ← word
-  match w.toInt? with
-  | some n => return n
-  | none => throw s!"expected a whole number, not {w}"
+/-- A whole number, without a detour through a text, because there can be millions of them. -/
+partial def int : Words Int := do
+  let bytes ← read
+  let rec skip (k : Nat) : Nat := if h : k < bytes.size then if bytes[k] ≤ 32 then skip (k + 1) else k else k
+  let rec digits (k n : Nat) : Nat × Nat := if h : k < bytes.size then
+      if 48 ≤ bytes[k] && bytes[k] ≤ 57 then digits (k + 1) (n * 10 + (bytes[k].toNat - 48)) else (k, n)
+    else (k, n)
+  let start := skip (← get)
+  let minus := bytes[start]? = some 45
+  let first := if minus then start + 1 else start
+  let (stop, n) := digits first 0
+  if first = stop || (bytes[stop]?.any (32 < ·)) then throw s!"expected a whole number, not {← word}"
+  set stop
+  return if minus then -(n : Int) else n
 def nat : Words Nat := do
   let n ← int
   if n < 0 then throw s!"expected a number that is not negative, not {n}" else return n.toNat
@@ -74,7 +85,7 @@ def worn : Words Worn := do
 
 def header : Words Header := do
   expect "certificate"
-  if (← nat) ≠ 1 then throw "this certificate has another format"
+  if (← nat) ≠ 3 then throw "this certificate has another format"
   let version ← field "data" word
   let level ← field "level" nat
   let limit : Words (Stat × Rat) := do return (← stat, ← fraction)
@@ -83,36 +94,82 @@ def header : Words Header := do
     low := ← field "low" (times limit), high := ← field "high" (times limit)
     lowEP := ← field "lowEP" (maybe fraction), highEP := ← field "highEP" (maybe fraction)
     shields := ← field "shields" flag, insanity := ← field "insanity" nat, warded := ← field "warded" flag
-    drawback := ← field "drawback" (maybe fraction), tier := ← field "tier" nat, ban := ← field "ban" (times nat) }
-  let best ← field "best" fraction
+    drawback := ← field "drawback" (maybe fraction), tier := ← field "tier" nat, ban := ← field "ban" (times nat)
+    force := ← field "force" (times (times nat)), classGear := ← field "class-gear" flag
+    magics := ← field "magics" (maybe (times nat)), styles := ← field "styles" (maybe (times nat)) }
+  let points : Words Points := do return ⟨← nat, ← nat, ← nat, ← nat⟩
+  let kit : Words Kit := do return ⟨← field "points" points, ← field "with-magics" (times nat), ← field "with-styles" (times nat)⟩
   let slot := field "slot" (maybe worn)
-  return { version, level, ask, best, build := ⟨← slot, ← slot, ← slot, ← slot, ← slot, ← slot⟩ }
+  let build : Words Build := do return ⟨← slot, ← slot, ← slot, ← slot, ← slot, ← slot⟩
+  match ← field "claim" word with
+  | "best" => do let v ← fraction; let k ← kit; return { version, level, ask, claim := .best (← build) k v }
+  | "at-most" => return { version, level, ask, claim := .atMost (← fraction) }
+  | "impossible" => return { version, level, ask, claim := .impossible }
+  | w => throw s!"unknown claim {w}"
 
 def row (K : Nat) : Words (Row K) := do
   let mut out := #[]
   for _ in [0:K] do out := out.push (← int)
   if h : out.size = K then return ⟨out, h⟩ else throw "a row is too short"
 
-/-- `e`: empty, `p`: prices, `t`: thin, `c`: a candidate, `g`: a gem. -/
+/-- `p`: prices, `x`: prices that close the case, `w`: a piece is worn, `d`: nothing is left for a slot, `u`: a known case,
+`l`: the last slot, `f`: the sockets of a piece, `o`: one that the lanes leave, `r`: the lanes close the rest. -/
 partial def tree (K : Nat) : Words (Tree K) := do
   match ← word with
-  | "e" => return .empty
   | "p" => return .price (← row K) (← tree K)
-  | "t" => return .thin (← tree K)
-  | "c" => return .cand (← nat) (← nat) (← tree K) (← tree K)
-  | "g" => return .gem (← nat) (← tree K) (← tree K)
+  | "x" => return .price (← row K) .rest
+  | "w" => return .wear (← nat) (← tree K) (← tree K)
+  | "d" => return .done (← nat)
+  | "u" => return .use (← nat)
+  | "l" => return .last (← times nat) (← tree K)
+  | "f" => return .fill (← nat) (← flag) (← times nat) (← tree K)
+  | "o" => return .one (← tree K) (← tree K)
+  | "r" => return .rest
   | w => throw s!"unknown step {w}"
 
-def certificate (K : Nat) : Words (Certificate K) := do
+/-- `p`, `x`: as above, `g`: with a jewel and without it. -/
+partial def gems (K : Nat) : Words (Gems K) := do
+  match ← word with
+  | "p" => return .price (← row K) (← gems K)
+  | "x" => return .price (← row K) .stop
+  | "g" => return .gem (← nat) (← gems K) (← gems K)
+  | w => throw s!"unknown step {w}"
+
+def group : Words Group := do
+  match ← nat with
+  | 0 => return .chest
+  | 1 => return .legs
+  | 2 => return .shield
+  | 3 => return .amulet
+  | 4 => return .helmet
+  | 5 => return .other
+  | n => throw s!"there is no group {n}"
+
+def step (K : Nat) : Words (Known K × Step K) := do
+  let known : Known K := ⟨← field "case" (times do return (← nat, ← group)), ← row K, ← nat⟩
+  match ← word with
+  | "gems" => return (known, .gems (← gems K))
+  | "pieces" => return (known, .cases (← tree K))
+  | w => throw s!"unknown case {w}"
+
+def piecework (K : Nat) : Words (Piecework K) := do
   if (← field "rules" nat) ≠ K then throw s!"there are {K} rules, but the certificate has another number of prices"
   let price ← field "prices" (row K)
   expect "best-pieces"
-  let chest ← int; let legs ← int; let shield ← int; let amulet ← int; let helmet ← int; let other ← int
-  let top : Group → Int := fun | .chest => chest | .legs => legs | .shield => shield | .amulet => amulet | .helmet => helmet | .other => other
-  let slack ← field "slack" int
-  let t00 ← field "cases" (tree K); let t10 ← field "cases" (tree K); let t01 ← field "cases" (tree K); let t11 ← field "cases" (tree K)
+  let top : Table Int := ⟨← int, ← int, ← int, ← int, ← int, ← int⟩
+  return ⟨price, top.get, ← field "slack" int, ← field "filters" (times (row K)), ← field "lanes" (times (row K)), ← field "cases" (times (step K))⟩
+
+def parts : (sets : List (List Rule)) → Words (Parts sets)
+  | [] => return ()
+  | r :: l => return (← piecework r.length, ← parts l)
+
+def certificate (d : Site) (a : Ask) (top : Option Rat) : Words (Certificate d a top) := do
+  let always ← field "always" flag
+  let sets := ruleSets d a top always
+  if (← field "parts" nat) ≠ sets.length then throw s!"there are {sets.length} sets of rules, but the certificate has another number of parts"
+  let out ← parts sets
   expect "end"
-  return ⟨price, top, slack, fun amulet helmet => if amulet then if helmet then t11 else t10 else if helmet then t01 else t00⟩
+  return ⟨always, out⟩
 
 /-! ## In words -/
 
@@ -128,17 +185,24 @@ def Rat.words (x : Rat) (n : Nat := 6) : String := Id.run do
       return sign ++ (digits.dropEnd k).toString ++ "." ++ (digits.takeEnd k).toString
   return s!"{x.num}/{x.den}"
 
+/-- The same, with the closest number with two decimals after a fraction. -/
+def Rat.about (x : Rat) : String :=
+  if (x * 1000000).den = 1 then Rat.words x else s!"{Rat.words x} (about {Rat.words ((x * 100 + 1/2).floor / 100)})"
+
 def Stat.word (s : Stat) : String := statNames[s]!
 
 def Ask.words (d : Site) (a : Ask) : List String :=
   let sum (l : List String) := " + ".intercalate l
+  let some_ (l : List String) := if l.isEmpty then "none" else sum l
   let part (w : Rat) (name : String) := if w = 1 then name else s!"{Rat.words w} x {name}"
   let goal := a.goal.map (fun g => part g.2 (Stat.word g.1)) ++ if a.goalEP = 0 then [] else [part a.goalEP "EP"]
   let rules := a.low.map (fun r => s!"{Stat.word r.1} at least {Rat.words r.2}") ++ a.high.map (fun r => s!"{Stat.word r.1} at most {Rat.words r.2}")
     ++ (a.lowEP.toList.map fun v => s!"EP above {Rat.words v}") ++ (a.highEP.toList.map fun v => s!"EP at most {Rat.words v}")
     ++ [s!"insanity at most {a.insanity}" ++ if a.warded then " after warding" else "",
         match a.drawback with | some v => s!"drawback at most {Rat.words v}" | none => "any drawback",
-        if a.shields then "shields allowed" else "no shields", "no class gear", s!"jewels up to tier {a.tier + 1} of {d.tiers}"]
+        if a.shields then "shields allowed" else "no shields", if a.classGear then "class gear allowed" else "no class gear", s!"jewels up to tier {a.tier + 1} of {d.tiers}"]
+    ++ (a.magics.toList.map fun l => "magics: " ++ some_ (l.map (d.magics.getD · "?"))) ++ (a.styles.toList.map fun l => "styles: " ++ some_ (l.map (d.styles.getD · "?")))
+    ++ (a.force.map fun l => "with " ++ (match l with | [] => "nothing" | k :: _ => (d.items[k]?.map (·.name)).getD "?") ++ if l.length > 1 then s!" or {l.length - 1} more" else "")
     ++ if a.ban.isEmpty then [] else [s!"{a.ban.length} items banned"]
   [s!"Goal: most {sum goal}, player level {d.level}", s!"Rules: {", ".intercalate rules}"]
 
@@ -151,8 +215,14 @@ def Worn.words (d : Site) (w : Worn) : String :=
   s!"{some_ (w.modifier.toList.map (name d.modifiers (·.name)) ++ w.faction.toList.map (name d.factions (·.name))) "no modifier"} | " ++
   s!"{if w.jewels.isEmpty then "no jewels" else ", ".intercalate (w.jewels.map jewel)}"
 
+def Kit.words (d : Site) (k : Kit) : List String :=
+  let uses := k.magics.map (d.magics.getD · "?") ++ k.styles.map (d.styles.getD · "?")
+  if uses.isEmpty && k.points.spent = 0 then [] else
+    [s!"For a {classOf d k.points} with {k.points.magic} Magic, {k.points.strength} Strength, {k.points.weapons} Weapons, {k.points.spirit} Spirit"
+      ++ if uses.isEmpty then "" else ": " ++ ", ".intercalate uses]
+
 def Build.words (d : Site) (b : Build) : List String :=
   let stats := (List.finRange 12).filterMap fun s => let t := b.total d s; if t = 0 then none else some s!"{Stat.word s} {Rat.words (t / 10)}"
-  b.worn.map (Worn.words d) ++ [", ".intercalate (stats ++ [s!"EP {Rat.words (b.epShown d 1)}"])]
+  b.worn.map (Worn.words d) ++ [", ".intercalate (stats ++ [s!"EP {Rat.words (b.epShown d d.spiritMax)}"])]
 
 end BuildProof

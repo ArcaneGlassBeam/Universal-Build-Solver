@@ -3,7 +3,7 @@
     make && make proof
     python3 tests/certificates.py [--data FILE] [NAME...]
 
-The names are those in searches.json. Left out, it takes the searches that have a small certificate for game data v1.21.25.4.
+The names are those in searches.json. Left out, it takes all but "everything", whose certificate has 80 MB.
 """
 import argparse
 import json
@@ -15,31 +15,54 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CHECKER = HERE.parent / "proof/.lake/build/bin/check_proof"
-SMALL = ["default", "shields", "defense", "power", "level100", "weighted", "max_size", "tier_grand"]
+HUGE = 10**12
 
 
 def altered(text):
     """Certificates that claim too much or prove too little. Each differs from the right one in one place."""
-    def number(word, change):
+    def number(word, change, text=text):
         return re.sub(rf"(?<=\b{word} )-?\d+", lambda m: str(int(m[0]) + change), text, count=1)
+
+    def claim(new):
+        return re.sub(r"(?<=\nclaim ).*?(?=\nalways)", new, text, count=1, flags=re.S)
     yield "a lower goal for the build", number("best", -1)
     yield "a higher goal for the build", number("best", 1)
+    yield "no build at all", claim("impossible")
+    yield "a lower ceiling", claim("at-most 1012/10")
     yield "a lower EP rule", number("lowEP", -1)
     yield "shields allowed", text.replace("shields 0", "shields 1", 1)
+    yield "class gear allowed", text.replace("class-gear 0", "class-gear 1", 1)
+    yield "drawback allowed", re.sub(r"\ndrawback \S+", "\ndrawback -", text, count=1)
     yield "insanity allowed", number("insanity", 1)
     yield "a higher level", number("level", 5)
     yield "a lower price", number("prices", -100)
     yield "a best piece that is worth less", number("best-pieces", -1)
-    yield "the same, with the slack corrected", re.sub(r"(?<=\bslack )\d+", lambda m: str(int(m[0]) - 1), number("best-pieces", -1), count=1)
+    yield "the same, with the slack corrected", number("slack", -1, number("best-pieces", -1))
+    yield "less slack", number("slack", -1)
     yield "the end missing", text[:len(text) // 2]
-    parts = re.split(r"(?=\bcases\b)", text)
-    for k in range(1, len(parts)):
-        yield f"part {k} of the cases closed without a reason", "".join(parts[:k] + ["cases e\n"] + parts[k + 1:]) + ("end\n" if k + 1 == len(parts) else "")
+    # the cases: "case", the open slots, what the decided ones bring (a number per rule), free sockets, "pieces" or "gems", the steps
+    head, *cases = re.split(r"(?=\ncase )", text.removesuffix("\nend\n"))
+
+    def case(k, steps=None, base=None):
+        words = cases[k].split()
+        at = 2 + 2 * int(words[1]); kind = next(i for i, w in enumerate(words) if w in ("pieces", "gems"))
+        if base is not None:
+            words[at:kind - 1] = [str(int(x) + base) for x in words[at:kind - 1]]
+        return head + "".join(cases[:k]) + "\n" + " ".join(words if steps is None else words[:kind + 1] + [steps]) + "".join(cases[k + 1:]) + "\nend\n"
+    last = len(cases) - 1
+    used = int(re.search(r" u (\d+)", text)[1])
+    yield "a last case that uses itself", case(last, f"u {last}")
+    yield "a last case without a reason", case(last, "d 0")
+    yield "a last case closed by no prices", case(last, "l 0 r")
+    yield "a last case closed by prices of 0", case(last, "x " + "0 " * int(re.search(r"\brules (\d+)", text)[1]))
+    yield "a last case for less than all builds", case(last, base=-1)
+    yield "a used case that claims more than it proves", case(used, base=HUGE)
+    yield "one case fewer", head + "".join(cases[:last]) + "\nend\n"
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("names", nargs="*", default=SMALL)
+    ap.add_argument("names", nargs="*")
     ap.add_argument("--data", default=str(HERE.parent / "ao_gear_equipment.bin"))
     a = ap.parse_args()
     args = {t["name"]: t["args"].split() for t in json.loads((HERE / "searches.json").read_text())}
@@ -49,10 +72,11 @@ def main():
 
         def verdict():
             run = subprocess.run([CHECKER, a.data, file], capture_output=True, text=True)
-            last = re.search(r"^(VERIFIED|REFUSED).*|uncaught exception.*", run.stdout + run.stderr, re.M)
-            return run.returncode == 0 and "VERIFIED" in run.stdout, last[0] if last else "no verdict"
+            said = [m[0] for m in re.finditer(r"^(VERIFIED|REFUSED).*|uncaught exception.*", run.stdout + run.stderr, re.M)]
+            ok = run.returncode == 0 and bool(said) and all(x.startswith("VERIFIED") for x in said)
+            return ok, f"{len(said)} claims, the last one {said[-1]}" if len(said) > 1 else said[0] if said else "no verdict"
 
-        for name in a.names:
+        for name in a.names or [n for n in args if n != "everything"]:
             file.unlink(missing_ok=True)
             run = subprocess.run([HERE.parent / "ao_solver", "--data", a.data, "--certificate", file, *args[name]], capture_output=True, text=True)
             ok, said = verdict() if file.exists() else (False, (run.stdout + run.stderr).strip().splitlines()[-1])

@@ -1,27 +1,21 @@
 import BuildProof
 open BuildProof Lean
 
-/-- How much of its stats Spirit gear gives, for these stat points. -/
-def spiritFor (m : Json) (level points : Nat) : Except String Rat := do
-  let c ← Json.at m ["constants"]
-  let most := level * (← Json.nat c ["statPointsPerLevel"])
-  let x := (if most = 0 then 0 else (points : Rat) /ᶠ most) *ᶠ (← Json.double c ["spiritArmor", "ratioMultiplier"])
-  return min (max x (← Json.double c ["spiritArmor", "minScale"])) (← Json.double c ["spiritArmor", "maxScale"])
-
 /-- Compares the formulas with builds that the site itself has scored. -/
 def compareWithSite (data tests : System.FilePath) : IO UInt32 := do
   let file ← IO.FS.readBinFile data
   let t ← IO.ofExcept (Json.parse (← IO.FS.readFile tests))
-  let mut sites : Std.HashMap Nat (Site × Json) := {}
+  let mut sites : Std.HashMap Nat Site := {}
   let mut wrong := 0
   for group in ["current", "full"] do
     let mut right := 0
     let builds ← IO.ofExcept (Json.list t [group])
     for b in builds do
       let level ← if group == "full" then IO.ofExcept (Json.nat b ["level"]) else pure 175
-      if !sites.contains level then sites := sites.insert level (← IO.ofExcept (readSite file level))
-      let some (d, m) := sites[level]? | pure ()
-      let spirit ← IO.ofExcept <| if group == "full" then do spiritFor m level (← (← (← Json.at b ["points"]).getArrVal? 3).getNat?) else spiritFor m level 0
+      if !sites.contains level then sites := sites.insert level (← IO.ofExcept (readSite file level)).1
+      let some d := sites[level]? | pure ()
+      let points ← if group == "full" then IO.ofExcept do (← Json.list b ["points"]).mapM (·.getNat?) else pure #[0, 0, 0, 0]
+      let spirit := spiritScale d ⟨points[0]!, points[1]!, points[2]!, points[3]!⟩
       let find {α : Type} (l : Array α) (share : α → Nat) (j : Json) : Option Nat := match j.getNat? with
         | .ok n => if n = 0 then none else l.findIdx? (share · = n)
         | .error _ => none
@@ -53,34 +47,56 @@ def compareWithSite (data tests : System.FilePath) : IO UInt32 := do
     IO.println s!"{group}: {right} of {builds.size} builds have the stats and EP that the site shows"
   return if wrong = 0 then 0 else 1
 
-/-- Checks a certificate. The answer is `accept`, which `accept_sound` is about. -/
-def checkCertificate (data file : System.FilePath) : IO UInt32 := do
+/-- Checks the certificates in a file. The answer is `accept`, which `accept_sound` is about. -/
+def checkCertificates (data file : System.FilePath) : IO UInt32 := do
   let bytes ← IO.FS.readBinFile file
-  let start ← IO.monoMsNow
-  let (h, pos) ← IO.ofExcept (header 0 bytes)
-  let (d, _) ← IO.ofExcept (readSite (← IO.FS.readBinFile data) h.level)
-  if d.version ≠ h.version then
-    IO.println s!"REFUSED: the certificate is for data {h.version}, but the file has {d.version}"
-    return 1
-  let (c, _) ← IO.ofExcept (certificate (rulesOf d h.ask h.best).length pos bytes)
-  IO.println s!"AO Gear data {d.version}, {d.items.size} items"
-  for line in Ask.words d h.ask do IO.println line
-  IO.println "Build:"
-  for line in Build.words d h.build do IO.println s!"  {line}"
-  (← IO.getStdout).flush
-  let ok := accept d h.ask h.build h.best c
-  if ok then IO.println s!"VERIFIED: the build is allowed, and no allowed build has a goal above {Rat.words h.best}"
-  else if !legal d h.ask h.build then IO.println "REFUSED: the build is not allowed"
-  else if goalOf d h.ask h.build ≠ h.best then IO.println s!"REFUSED: the goal of the build is {Rat.words (goalOf d h.ask h.build)}, not {Rat.words h.best}"
-  else IO.println "REFUSED: the certificate does not show that nothing beats the build"
-  IO.println s!"{(← IO.monoMsNow) - start} ms"
-  return if ok then 0 else 1
+  let blob ← IO.FS.readBinFile data
+  let mut site : Option Site := none
+  let mut pos := 0
+  let mut refused := 0
+  repeat
+    let start ← IO.monoMsNow
+    let (h, next) ← IO.ofExcept (header pos bytes)
+    let d ← match site.filter (·.level = h.level) with
+      | some d => pure d
+      | none => pure (← IO.ofExcept (readSite blob h.level)).1
+    if d.version ≠ h.version then
+      IO.println s!"REFUSED: the certificate is for data {h.version}, but the file has {d.version}"
+      return 1
+    if site.isNone then IO.println s!"AO Gear data {d.version}, {d.items.size} items"
+    site := d
+    let (c, next) ← IO.ofExcept (certificate d h.ask h.claim.top next bytes)
+    for line in Ask.words d h.ask do IO.println line
+    if let .best b k _ := h.claim then
+      IO.println "Build:"
+      for line in Build.words d b ++ Kit.words d k do IO.println s!"  {line}"
+    (← IO.getStdout).flush
+    if accept d h.ask h.claim c then
+      let claim := match h.claim with
+        | .best _ _ v => s!"the build is allowed, and no allowed build has a goal above {Rat.about v}"
+        | .atMost v => s!"no allowed build has a goal above {Rat.about v}"
+        | .impossible => "no build meets these rules"
+      IO.println s!"VERIFIED: {claim}"
+    else
+      refused := refused + 1
+      let why := match h.claim with
+        | .best b k v =>
+          if !legal d h.ask b k then "the build is not allowed"
+          else if goalOf d h.ask b ≠ v then s!"the goal of the build is {Rat.about (goalOf d h.ask b)}, not {Rat.about v}"
+          else "the certificate does not show that nothing beats the build"
+        | .atMost v => s!"the certificate does not show that no allowed build has a goal above {Rat.about v}"
+        | .impossible => "the certificate does not show that no build meets these rules"
+      IO.println s!"REFUSED: {why}"
+    IO.println s!"{(← IO.monoMsNow) - start} ms"
+    pos := next
+    if finished bytes pos then break
+  return if refused = 0 then 0 else 1
 
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["--compare", data, tests] => compareWithSite data tests
-  | [data, file] => checkCertificate data file
+  | [data, file] => checkCertificates data file
   | _ =>
-    IO.println "check_proof DATA CERTIFICATE         check a certificate from ao_solver --certificate"
+    IO.println "check_proof DATA CERTIFICATE         check what is in a file from ao_solver --certificate"
     IO.println "check_proof --compare DATA TESTS     compare the formulas with builds scored by the site"
     return 2

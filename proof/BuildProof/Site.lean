@@ -66,6 +66,9 @@ structure Item where
   imbue : Option (StatList × Rat)
   /-- Arcanium or fighting style gear without a chosen magic or style. -/
   template : Bool
+  /-- The magic or the fighting style it is for. -/
+  magic : Option Nat
+  style : Option Nat
   flat : StatList
 
 structure Enchant where
@@ -87,6 +90,14 @@ structure Gem where
   share : Nat
   stats : StatList
   drawback : Rat
+
+/-- A class that changes how many magics and fighting styles a player can have. -/
+structure Awakening where
+  name : String
+  secondMagic : Bool
+  secondStyle : Bool
+  noMagic : Bool
+  noStyle : Bool
 
 /-- Everything the formulas need. The numbers are doubles, except those of `epWeight`. -/
 structure Site where
@@ -129,6 +140,21 @@ structure Site where
   capInsanity : Nat
   /-- What a point of each stat is worth in EP. These are exact, not doubles. -/
   epWeight : Stats
+  magics : Array String
+  styles : Array String
+  awakenings : List Awakening
+  pointsPerLevel : Nat
+  /-- The shares of the stat points that make a class. -/
+  savantLow : Rat
+  savantHigh : Rat
+  hybrid : Rat
+  pure : Rat
+  dominant : Rat
+  subRatio : Rat
+  /-- How much of its stats Spirit gear gives: the share of points in Spirit times `spiritRatio`, between the other two. -/
+  spiritRatio : Rat
+  spiritMin : Rat
+  spiritMax : Rat
 
 /-! ## A single item -/
 
@@ -292,5 +318,47 @@ def Build.ep (d : Site) (b : Build) (spirit : Rat) : Rat :=
 
 /-- EP with two decimals, as the site shows it. -/
 def Build.epShown (d : Site) (b : Build) (spirit : Rat) : Rat := ((b.ep d spirit * 100 + 1/2).floor : Rat) / 100
+
+/-! ## Stat points and classes -/
+
+structure Points where
+  magic : Nat
+  strength : Nat
+  weapons : Nat
+  spirit : Nat
+  deriving Repr
+
+def Points.spent (p : Points) : Nat := p.magic + p.strength + p.weapons + p.spirit
+
+/-- The class these points make. It goes by shares of the points spent. -/
+def classOf (d : Site) (p : Points) : String :=
+  if p.spent = 0 then "No build" else
+  let mag := (p.magic : Rat) /ᶠ p.spent
+  let str := (p.strength : Rat) /ᶠ p.spent
+  let wpn := (p.weapons : Rat) /ᶠ p.spent
+  let spi := (p.spirit : Rat) /ᶠ p.spent
+  let middle (x : Rat) : Bool := d.savantLow ≤ x ∧ x < d.savantHigh
+  if middle mag && middle str && middle wpn && middle spi then "Savant" else
+  match [(spi, mag, "Paladin"), (spi, str, "Juggernaut"), (spi, wpn, "Knight"), (mag, str, "Warlock"), (mag, wpn, "Conjurer"), (str, wpn, "Warlord")].find?
+      fun x => d.hybrid ≤ x.1 ∧ d.hybrid ≤ x.2.1 with
+  | some x => x.2.2
+  | none =>
+  let single := [(spi, wpn, "Oracle"), (mag, wpn, "Mage"), (str, wpn, "Berserker"), (wpn, spi, "Warrior")]
+  match single.find? fun x => d.pure ≤ x.1 with
+  | some x => x.2.2
+  | none =>
+  match single.find? fun x => d.dominant ≤ x.1 ∧ x.2.1 < d.subRatio with
+  | some x => x.2.2
+  | none => "Savant"
+
+/-- How many magics and how many fighting styles a class can have. -/
+def abilitySlots (d : Site) (cls : String) : Nat × Nat := match d.awakenings.find? (·.name = cls) with
+  | some a => if a.secondMagic then (2, 0) else if a.secondStyle then (0, 2) else (if a.noMagic then 0 else 1, if a.noStyle then 0 else 1)
+  | none => (1, 1)
+
+/-- How much of its stats Spirit gear gives. It goes by the share of all points the level allows. -/
+def spiritScale (d : Site) (p : Points) : Rat :=
+  let most := d.level * d.pointsPerLevel
+  min (max ((if most = 0 then 0 else (p.spirit : Rat) /ᶠ most) *ᶠ d.spiritRatio) d.spiritMin) d.spiritMax
 
 end BuildProof

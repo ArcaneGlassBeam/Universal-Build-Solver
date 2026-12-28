@@ -2,8 +2,7 @@ import BuildProof.Site
 /-!
 # What is claimed
 
-What a player can ask for, which builds are allowed, and what it means that nothing beats a build. Class gear
-(Arcanium, fighting style and Spirit gear) is not covered: an `Ask` here never allows it.
+What a player can ask for, which builds are allowed, and what it means that nothing beats a build.
 -/
 
 namespace BuildProof
@@ -27,6 +26,13 @@ structure Ask where
   /-- The best tier of the jewels, by number. -/
   tier : Nat
   ban : List Nat
+  /-- One item of each of these lists has to be worn. -/
+  force : List (List Nat)
+  /-- Arcanium, fighting style and Spirit gear -/
+  classGear : Bool
+  /-- The player's magics and fighting styles. `none`: any -/
+  magics : Option (List Nat)
+  styles : Option (List Nat)
 
 /-- The highest level an item can have for this player. -/
 def topLevel (d : Site) (it : Item) : Nat :=
@@ -42,7 +48,7 @@ def JewelOk (d : Site) (a : Ask) (j : Jewel) : Prop := HalfOk d a j.main ∧ ∀
 /-- `it`, worn like this, can go in a slot of this kind. -/
 structure ItemOk (d : Site) (a : Ask) (kind : Kind) (w : Worn) (it : Item) : Prop where
   kind : it.kind = kind
-  gear : it.gear = .normal
+  gear : it.gear = .normal ∨ a.classGear = true
   allowed : w.item ∉ a.ban
   level : LevelOk d it w.level
   modifier : ∀ m ∈ w.modifier, m ∈ it.modifiers
@@ -63,8 +69,32 @@ def subOf (d : Site) (w : Worn) : Sub := (d.items[w.item]?.map (·.sub)).getD .p
 /-- Two accessories that can be worn together: not the same item, not two amulets, not two helmets. -/
 def Together (d : Site) (v w : Worn) : Prop := familyOf d v ≠ familyOf d w ∧ (subOf d v = .plain ∨ subOf d v ≠ subOf d w)
 
-/-- The stats of an allowed build do not depend on Spirit points, because it has no Spirit gear. -/
-abbrev Build.total (d : Site) (b : Build) (s : Stat) : Int := b.tenths d 1 s
+/-- What a player needs for a build: stat points, magics and fighting styles. -/
+structure Kit where
+  points : Points
+  magics : List Nat
+  styles : List Nat
+  deriving Repr
+
+/-- Can someone with these magics and styles wear this? -/
+structure Suits (magics styles : List Nat) (it : Item) : Prop where
+  noMagic : it.gear = .arcanium → it.template = true → magics = []
+  magic : ∀ m ∈ it.magic, m ∈ magics
+  noStyle : it.gear = .strength → it.template = true → styles = []
+  style : ∀ s ∈ it.style, s ∈ styles
+
+/-- Can a player of this level have this, and wear the build with it? With Spirit gear, there have to be enough points in
+Spirit for its full strength. -/
+structure KitOk (d : Site) (a : Ask) (b : Build) (k : Kit) : Prop where
+  points : k.points.spent ≤ d.level * d.pointsPerLevel
+  magics : k.magics.length ≤ (abilitySlots d (classOf d k.points)).1
+  styles : k.styles.length ≤ (abilitySlots d (classOf d k.points)).2
+  ownMagics : ∀ l ∈ a.magics, k.magics = l
+  ownStyles : ∀ l ∈ a.styles, k.styles = l
+  suits : ∀ w ∈ b.worn, ∀ it ∈ d.items[w.item]?, Suits k.magics k.styles it ∧ (it.gear = .spirit → spiritScale d k.points = d.spiritMax)
+
+/-- The stats of a build, with Spirit gear at full strength. -/
+abbrev Build.total (d : Site) (b : Build) (s : Stat) : Int := b.tenths d d.spiritMax s
 
 /-- The builds that can be worn and meet all rules. -/
 structure Legal (d : Site) (a : Ask) (b : Build) : Prop where
@@ -77,17 +107,37 @@ structure Legal (d : Site) (a : Ask) (b : Build) : Prop where
   together : b.accessories.Pairwise (Together d)
   low : ∀ r ∈ a.low, r.2 ≤ b.total d r.1 / 10
   high : ∀ r ∈ a.high, (b.total d r.1 / 10 : Rat) ≤ r.2
-  lowEP : ∀ v ∈ a.lowEP, v < b.epShown d 1
-  highEP : ∀ v ∈ a.highEP, b.epShown d 1 ≤ v
-  insanity : (b.worn.map fun w => slotTenths d w 1 Stat.insanity).sum
-    - (if a.warded then (b.worn.map fun w => slotTenths d w 1 Stat.warding).sum else 0) ≤ 10 * a.insanity
+  lowEP : ∀ v ∈ a.lowEP, v < b.epShown d d.spiritMax
+  highEP : ∀ v ∈ a.highEP, b.epShown d d.spiritMax ≤ v
+  insanity : (b.worn.map fun w => slotTenths d w d.spiritMax Stat.insanity).sum
+    - (if a.warded then (b.worn.map fun w => slotTenths d w d.spiritMax Stat.warding).sum else 0) ≤ 10 * a.insanity
   drawback : ∀ v ∈ a.drawback, (b.total d Stat.drawback / 10 : Rat) ≤ v
+  force : ∀ l ∈ a.force, ∃ w ∈ b.worn, w.item ∈ l
+  kit : ∃ k, KitOk d a b k
 
 /-- What the player wants as much as possible of. -/
 def goalOf (d : Site) (a : Ask) (b : Build) : Rat :=
-  (a.goal.map fun g => g.2 * (b.total d g.1 / 10 : Rat)).sum + a.goalEP * b.ep d 1
+  (a.goal.map fun g => g.2 * (b.total d g.1 / 10 : Rat)).sum + a.goalEP * b.ep d d.spiritMax
 
-/-- **The claim.** No allowed build has a higher goal than `best`. -/
-def NothingBeats (d : Site) (a : Ask) (best : Rat) : Prop := ∀ b, Legal d a b → goalOf d a b ≤ best
+/-- What a certificate can say about a question. -/
+inductive Claim where
+  /-- This build is allowed, has this goal, and nothing beats it. -/
+  | best (build : Build) (kit : Kit) (goal : Rat)
+  /-- No allowed build has a higher goal than this. -/
+  | atMost (goal : Rat)
+  /-- No build is allowed. -/
+  | impossible
+
+/-- A number that no allowed build can beat, or nothing if there is no allowed build. -/
+def Claim.top : Claim → Option Rat
+  | .best _ _ v => some v
+  | .atMost v => some v
+  | .impossible => none
+
+/-- What it means that a claim is true. -/
+def Claim.True (d : Site) (a : Ask) : Claim → Prop
+  | .best b _ v => Legal d a b ∧ goalOf d a b = v ∧ ∀ b', Legal d a b' → goalOf d a b' ≤ v
+  | .atMost v => ∀ b, Legal d a b → goalOf d a b ≤ v
+  | .impossible => ∀ b, ¬ Legal d a b
 
 end BuildProof
