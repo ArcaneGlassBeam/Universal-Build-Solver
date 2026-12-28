@@ -7,8 +7,10 @@
 // engine.hpp   the site's data file and stat formulas
 // search.hpp   the search and its proof (starts with how it works)
 // verify.hpp   checks engine.hpp against builds scored by the site
+// certificate.hpp   writes a proof of the answer that the checker in proof/ can verify
 #include "search.hpp"
 #include "verify.hpp"
+#include "certificate.hpp"
 #include <filesystem>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -191,6 +193,7 @@ These add to whichever rules are in use:
   --threads N                 processor threads to use (default: all)
   --stats                     show how much work the search did
   --verify FILE               check the stat math against site_test_builds.json
+  --certificate FILE          also write a proof that nothing beats the build, for the checker in proof/
 )";
 
 static Args read_args(int argc, char** argv) {
@@ -198,7 +201,7 @@ static Args read_args(int argc, char** argv) {
     static const std::vector<std::pair<std::string, int>> known = {
         {"data", 1}, {"refresh", 0}, {"level", 1}, {"goal", 2}, {"min", 2}, {"max", 2}, {"set", 2}, {"bounty", 0}, {"shields", 0},
         {"class-gear", 0}, {"magic", 2}, {"style", 2}, {"drawback", 3}, {"insanity", 1}, {"warded", 0}, {"force", 2}, {"ban", 2},
-        {"tier", 1}, {"time", 1}, {"curve", 0}, {"threads", 1}, {"stats", 0}, {"verify", 1}, {"help", 0}};
+        {"tier", 1}, {"time", 1}, {"curve", 0}, {"threads", 1}, {"stats", 0}, {"verify", 1}, {"certificate", 1}, {"help", 0}};
     Args out;
     auto is_option = [](const char* s) { return s[0] == '-' && s[1] == '-'; };
     for (int i = 1; i < argc; i++) {
@@ -421,6 +424,7 @@ int main(int argc, char** argv) {
         return 0;
     };
 
+    if (args.has("curve") && args.has("certificate")) die("--certificate proves one build, and --curve finds none");
     if (args.has("curve")) {
         const double* ep = ask.low.find(EP);
         if (!ep) die("--curve needs an EP minimum");
@@ -433,7 +437,7 @@ int main(int argc, char** argv) {
     std::printf("Searching...\n"); std::fflush(stdout);
     Answer ans = best_build(eng, ask, seconds, threads, [](const std::string& s) { std::puts(s.c_str()); std::fflush(stdout); });
     if (!ans.found) {
-        if (ans.proven) std::printf("\nNo build can meet these rules (proven).\n");
+        if (ans.proven) std::printf("\nNo build can meet these rules (proven).\n%s", args.has("certificate") ? "\nNo certificate: it needs a build\n" : "");
         else std::printf("\nRan out of time before finding a build, so there may still be one (goal at most %.2f). Try a higher --time.\n", ans.bound);
         return finish();
     }
@@ -447,6 +451,16 @@ int main(int argc, char** argv) {
         bool less = false; Units u = goal_units(eng, ask);
         for (int s = 0; s < WAR; s++) less |= u.k[s] < 0 || ask.high.find(s) || ask.high.find(EP);
         if (less) std::printf("  Note: assumes Spirit gear at full strength. Under a maximum, spending fewer points could do better.\n");
+    }
+    if (args.has("certificate")) {
+        Certifier c(eng, ask, seconds);
+        auto text = ans.proven ? c.write(ans.build) : std::nullopt;
+        if (text) {
+            const std::string file = args.one("certificate");
+            if (std::ofstream out(file, std::ios::binary); !(out << *text)) die("Can't write %s", file.c_str());
+            std::printf("\nCertificate: %s (%ld cases, %ld sets of prices, %.0f KB)\n", file.c_str(), c.cases, c.prices, double(text->size()) / 1000);
+        } else std::printf("\nNo certificate: %s\n", ans.proven ? c.problem.c_str() : "the answer is not proven");
+        return finish();
     }
     if (ask.atlantean()) return finish();
 
