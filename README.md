@@ -296,7 +296,7 @@ These searches are as proven as before, but only by the C++ code. A certificate 
 |---|---|
 | Stats and EP of 1,300 builds scored by the site, against the formulas in Lean | Identical |
 | 24,000 random builds, about 44% of them allowed, judged by the rules in Lean and by the solver's [`check`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L126-L158) | Same verdict for all |
-| 14 altered copies of the default search's certificate: another goal, looser rules, lower prices, missing cases ([`tests/certificates.py`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/tests/certificates.py#L20-L36)) | All refused |
+| 14 altered copies of the default search's certificate: another goal, looser rules, lower prices, missing cases ([`tests/certificates.py`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/tests/certificates.py#L21-L37)) | All refused |
 
 The second test first showed two differences. The solver's `check`, a last look at a finished build, does not object to an item in the wrong slot, or to a faction together with a modifier other than Atlantean. The rules in Lean do, and the search never makes such builds. The 24,000 builds contain neither.
 
