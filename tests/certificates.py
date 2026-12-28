@@ -3,11 +3,12 @@
     make && make proof
     python3 tests/certificates.py [--data FILE] [NAME...]
 
-The names are those in searches.json. Left out, it takes all but "everything", whose certificate has 80 MB.
+The names are those in searches.json and in MORE below. Left out, it takes all but "everything", whose certificate has 80 MB.
 """
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHECKER = HERE.parent / "proof/.lake/build/bin/check_proof"
 HUGE = 10**12
+MORE = {
+    "impossible": "--min Size=300 --max Size=250",
+    "max_ep": "--min Defense=1000 Dexterity=200 Size=200 EP=1100 --max EP=1110",
+    "forced": "--goal Power=1 Resistance=2 --min Size=199 EP=860 Haste=76 Dexterity=234 --max Range=7 --class-gear --force 'Earthmancer Hat'",
+    "insanity7": "--goal EP --insanity 7",                  # more than the site counts
+    "free_rule": "--goal Defense=2 Resistance=1/3 --min Resistance=19 Pierce=6 Regeneration=24 --style boxing --drawback",  # some cases have rules with a price of 0
+}
 
 
 def altered(text):
@@ -65,7 +73,7 @@ def main():
     ap.add_argument("names", nargs="*")
     ap.add_argument("--data", default=str(HERE.parent / "ao_gear_equipment.bin"))
     a = ap.parse_args()
-    args = {t["name"]: t["args"].split() for t in json.loads((HERE / "searches.json").read_text())}
+    args = {t["name"]: t["args"].split() for t in json.loads((HERE / "searches.json").read_text())} | {k: shlex.split(v) for k, v in MORE.items()}
     wrong = 0
     with tempfile.TemporaryDirectory() as folder:
         file = Path(folder) / "certificate"

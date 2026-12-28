@@ -245,10 +245,10 @@ private:
     i64 worth(const Row& price, i64 socket, const Cand& p) const { return worth(price, p.row) + socket * p.sockets; }
 
     /// Leaves out what something else in the list beats.
-    template <class T, class Beats> static void thin(std::vector<T>& l, Beats beats) {
+    template <class T, class Beats> void thin(std::vector<T>& l, Beats beats) const {
         for (int turn = 0; turn < 2; turn++) {
             std::vector<T> left;
-            for (auto& x : l) if (std::none_of(left.begin(), left.end(), [&](auto& y) { return beats(y, x); })) left.push_back(x);
+            for (auto& x : l) if (top.late()) return; else if (std::none_of(left.begin(), left.end(), [&](auto& y) { return beats(y, x); })) left.push_back(x);
             std::reverse(left.begin(), left.end()); l = std::move(left);
         }
     }
@@ -467,6 +467,7 @@ private:
                     thin(at->second, [&](const Stone* y, const Stone* x) { return std::all_of(m.needs.begin(), m.needs.end(), [&](int s) { return !x->stats[s] || y->stats[s]; }) && at_most(x->row, y->row); });
                 }
                 auto expand = [&](auto&& self, int n, const std::vector<int>& need, const Row& r) -> void {
+                    if (top.late()) return;
                     if (need.empty()) { l.push_back(whole); l.back().sockets = n; l.back().row = r; return; }
                     if (n) for (auto* x : at->second) {
                         if (!x->stats[need[0]]) continue;
@@ -484,7 +485,7 @@ private:
         cands.emplace_back();
         for (auto& l : entries) l.push_back(&cands.back());
         sift();
-        return true;
+        return !top.late();
     }
     /// More prices for all pieces, now that the jewels are known better: the best ones for each pattern.
     void sift() {
@@ -660,7 +661,10 @@ private:
         // a little more of everything and all pieces in the open slots again: if that is closed too, it closes more than this case
         if (!whole) for (double part : {0.1, 0.01}) {
             Case d = start(slots_of(c)); d.base = c.base; d.free = c.free;
-            for (int i = 0; i < K; i++) d.base[i] += i64((trying ? 0 : part) * double(left) / K / std::max(double(price[i]), 0.2 * double(price[0]) * scale[0] / scale[i]));
+            if (!trying) for (int i = 0; i < K; i++) {      // most of what is cheap, and of what costs nothing not without end
+                const double cost = std::max(double(price[i]), 0.2 * double(price[0]) * scale[0] / scale[i]), more = part * double(left) / K;
+                d.base[i] += i64(more < cost * 10 * scale[i] ? more / cost : 10 * scale[i]);
+            }
             const Row base = d.base; Tree t, *before = std::exchange(out, &t); const bool outer = std::exchange(trying, true);
             const bool ok = walk(d, true);
             out = before; trying = outer;
