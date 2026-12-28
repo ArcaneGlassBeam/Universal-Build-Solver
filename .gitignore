@@ -2,6 +2,7 @@ ao_solver
 tests/fuzz
 tests/swaps
 __pycache__/
+proof/.lake/
 # the site's data: downloaded on the first run, not ours to share
 *.bin
 site_test_builds.json

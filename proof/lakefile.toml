@@ -1,0 +1,9 @@
+name = "build-proof"
+defaultTargets = ["BuildProof", "check_proof"]
+
+[[lean_lib]]
+name = "BuildProof"
+
+[[lean_exe]]
+name = "check_proof"
+root = "Main"

@@ -7,8 +7,10 @@
 // engine.hpp   the site's data file and stat formulas
 // search.hpp   the search and its proof (starts with how it works)
 // verify.hpp   checks engine.hpp against builds scored by the site
+// certificate.hpp   writes a proof of the answer that the checker in proof/ can verify
 #include "search.hpp"
 #include "verify.hpp"
+#include "certificate.hpp"
 #include <filesystem>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -191,6 +193,7 @@ These add to whichever rules are in use:
   --threads N                 processor threads to use (default: all)
   --stats                     show how much work the search did
   --verify FILE               check the stat math against site_test_builds.json
+  --certificate FILE          also write a proof of the answer, for the checker in proof/
 )";
 
 static Args read_args(int argc, char** argv) {
@@ -198,7 +201,7 @@ static Args read_args(int argc, char** argv) {
     static const std::vector<std::pair<std::string, int>> known = {
         {"data", 1}, {"refresh", 0}, {"level", 1}, {"goal", 2}, {"min", 2}, {"max", 2}, {"set", 2}, {"bounty", 0}, {"shields", 0},
         {"class-gear", 0}, {"magic", 2}, {"style", 2}, {"drawback", 3}, {"insanity", 1}, {"warded", 0}, {"force", 2}, {"ban", 2},
-        {"tier", 1}, {"time", 1}, {"curve", 0}, {"threads", 1}, {"stats", 0}, {"verify", 1}, {"help", 0}};
+        {"tier", 1}, {"time", 1}, {"curve", 0}, {"threads", 1}, {"stats", 0}, {"verify", 1}, {"certificate", 1}, {"help", 0}};
     Args out;
     auto is_option = [](const char* s) { return s[0] == '-' && s[1] == '-'; };
     for (int i = 1; i < argc; i++) {
@@ -380,12 +383,30 @@ static std::string describe(const Engine& eng, const Ask& ask) {
     return goal;
 }
 
+/// Writes certificates to a file, one after the other, and says so.
+static void save(const std::string& file, const std::vector<Certificate>& all) {
+    long cases = 0, prices = 0; std::string text;
+    for (auto& c : all) {
+        if (c.text.empty()) { std::printf("\nNo certificate: %s\n", c.problem.c_str()); return; }
+        text += c.text; cases += c.cases; prices += c.prices;
+    }
+    if (std::ofstream out(file, std::ios::binary); !(out << text)) die("Can't write %s", file.c_str());
+    std::printf("\nCertificate: %s (%ld cases, %ld sets of prices, %.0f KB)\n", file.c_str(), cases, prices, double(text.size()) / 1000);
+}
+
 /// Works out many ceilings at once, one per thread. As text, because one that ran out of time has to say so.
-static std::vector<std::string> ceilings(const Engine& eng, const std::vector<Ask>& asks, int threads, double seconds, const std::string& before) {
+/// `proofs`: also proves them. Then they are rounded up, because a proof is about the number that is shown.
+static std::vector<std::string> ceilings(const Engine& eng, const std::vector<Ask>& asks, int threads, double seconds, const std::string& before, std::vector<Certificate>* proofs = nullptr) {
     std::vector<std::string> out(asks.size());
+    if (proofs) proofs->resize(asks.size());
     std::atomic<size_t> next{0};
     auto work = [&] { for (size_t k; (k = next++) < asks.size();) {
         bool late = false; auto top = ceiling(eng, asks[k], 1, seconds, &late);
+        if (proofs) {
+            Certifier c(eng, asks[k], seconds);
+            if (top) *top = std::ceil(*top * 100 - 1e-6) / 100;
+            (*proofs)[k] = top ? c.at_most(Frac::make(std::llround(*top * 100), 100)) : c.impossible();
+        }
         out[k] = !top ? "impossible" : fmt(late ? "%s%.2f (or less, the time ran out)" : "%s%.2f", before.c_str(), *top);
     } };
     std::vector<std::thread> pool;
@@ -426,15 +447,22 @@ int main(int argc, char** argv) {
         if (!ep) die("--curve needs an EP minimum");
         std::vector<Ask> asks; std::vector<int> at;
         for (int v = int(*ep) - 40; v < int(*ep) + 60; v += 5) { asks.push_back(ask); asks.back().low.set(EP, v); at.push_back(v); }
-        auto tops = ceilings(eng, asks, threads, seconds, goal + " up to ");
+        std::vector<Certificate> proofs;
+        auto tops = ceilings(eng, asks, threads, seconds, goal + " up to ", args.has("certificate") ? &proofs : nullptr);
         for (size_t k = 0; k < at.size(); k++) std::printf("  EP %d: %s\n", at[k], tops[k].c_str());
+        if (args.has("certificate")) save(args.one("certificate"), proofs);
         return finish();
     }
+    auto certify = [&](const Answer& ans) {
+        Certifier c(eng, ask, seconds); Certificate none; none.problem = "the answer is not proven";
+        save(args.one("certificate"), {!ans.proven ? none : ans.found ? c.best(ans.build) : c.impossible()});
+    };
     std::printf("Searching...\n"); std::fflush(stdout);
     Answer ans = best_build(eng, ask, seconds, threads, [](const std::string& s) { std::puts(s.c_str()); std::fflush(stdout); });
     if (!ans.found) {
         if (ans.proven) std::printf("\nNo build can meet these rules (proven).\n");
         else std::printf("\nRan out of time before finding a build, so there may still be one (goal at most %.2f). Try a higher --time.\n", ans.bound);
+        if (args.has("certificate")) certify(ans);
         return finish();
     }
     auto wrong = check(eng, ask, ans.build);
@@ -448,6 +476,7 @@ int main(int argc, char** argv) {
         for (int s = 0; s < WAR; s++) less |= u.k[s] < 0 || ask.high.find(s) || ask.high.find(EP);
         if (less) std::printf("  Note: assumes Spirit gear at full strength. Under a maximum, spending fewer points could do better.\n");
     }
+    if (args.has("certificate")) { certify(ans); return finish(); }
     if (ask.atlantean()) return finish();
 
     std::vector<std::string> labels = {"all rules"}; std::vector<Ask> asks = {ask};
