@@ -65,7 +65,7 @@ The first run downloads the site's public item data and saves it next to the pro
 | `--tier Grand` | Best jewel tier |
 | `--time 900` | Seconds to spend before settling for the best build so far (default 600) |
 | `--curve` | How the goal's ceiling falls as the EP rule gets stricter |
-| `--certificate FILE` | Also write a proof that nothing beats the build, for [the checker in Lean](#a-proof-checked-in-lean) |
+| `--certificate FILE` | Also write a proof of the answer, for [the checker in Lean](#a-proof-checked-in-lean) |
 
 `./ao_solver --help` lists everything. Without options it solves the bounty it was first written for.
 
@@ -247,14 +247,19 @@ In a mathematician's terms: the lemmas above are proved, and the case analysis i
 
 ### A proof checked in Lean
 
-With `--certificate FILE` the solver also writes down why nothing beats the build. A separate program reads that file and either confirms it or refuses it. This program is written in [Lean 4](https://lean-lang.org), a proof assistant, and Lean has checked a proof that it is right:
+With `--certificate FILE` the solver also writes down a proof of its answer. A separate program reads that file and either confirms it or refuses it. This program is written in [Lean 4](https://lean-lang.org), a proof assistant, and Lean has checked a proof that it is right:
 
 ```lean
-theorem accept_sound (h : accept d a b best c = true) :
-    Legal d a b ∧ ∀ b', Legal d a b' → goalOf d a b' ≤ goalOf d a b
+theorem accept_sound (h : accept d a claim c = true) : claim.True d a
 ```
 
-Here `d` is the site's data, `a` the question, `b` the build and `c` the certificate. If the checker accepts, then the build is allowed and meets every rule, and no other such build has a higher goal ([`accept_sound`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Answer.lean#L95-L96), [`Legal`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Rules.lean#L70-L86)). Nothing is assumed about the certificate or about the C++ code that wrote it. A mistake in the search can lead to a refused certificate, but not to an accepted false one.
+Here `d` is the site's data, `a` the question, `claim` the answer and `c` the certificate. There are three kinds of answers ([`Claim`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Rules.lean#L123-L129), [`accept_sound`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Answer.lean#L131)):
+
+- **This build is the best one.** It is allowed and meets every rule ([`Legal`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Rules.lean#L100-L116)), and no other such build has a higher goal.
+- **No build has a goal above this number.** `--curve` gives such ceilings, and its file holds one certificate for each.
+- **No build meets these rules.**
+
+Nothing is assumed about the certificate or about the C++ code that wrote it. A mistake in the search can lead to a refused certificate, but not to an accepted false one.
 
 ```bash
 make proof                                   # needs elan, the installer of Lean
@@ -266,39 +271,49 @@ proof/.lake/build/bin/check_proof ao_gear_equipment.bin best.txt
 VERIFIED: the build is allowed, and no allowed build has a goal above 101.3
 ```
 
-**What a certificate says.** It uses inequality (4) and nothing else. The goal is treated as one more rule, namely that it has to be higher than that of the build. The claim is then that no build meets all rules. A certificate starts with prices for a first pass over all pieces, which the checker lists itself from the site's data. What this leaves is split into cases, and each case is thinned out or closed by prices of its own ([`Tree`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Cases.lean#L130), [`check_sound`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Cases.lean#L599)). The checker computes in whole numbers, so its own ceilings have no rounding error. The site's arithmetic is modelled as it is, with every sum and product rounded to a double ([`rnd`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Float.lean#L24)) and every slot rounded down to 0.1, and the bounds for it are part of the proof ([`slot_bounds`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Bounds.lean#L209)). Exchanges and fingerprints do not occur.
+**What a certificate says.** Nearly all of it is inequality (4). The goal is treated as one more rule, namely that it has to be higher than that of the build, and the claim is then that no build meets all rules. A certificate starts with prices for a first pass over all pieces, which the checker lists itself from the site's data. What this leaves is split into cases, and each case is thinned out or closed by prices of its own ([`Tree`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Cases.lean#L422), [`check_sound`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Cases.lean#L1121)). A closed case also closes every other one with the same open slots in which the pieces already chosen bring no more of anything. Such cases are written down once and then referred to, which keeps the files small.
 
-**What it covers.** Of the 19 test searches, nine have a certificate that the checker accepts. The times are from a cloud machine with 4 cores at 2.3 GHz, not from the laptop above:
+**Where prices are not enough.** The ceilings count the stats of a slot before the site rounds them down, so a build that falls short of a rule by less than that rounding stays open. For such a case the checker goes through all ways to put jewels in one piece after another, in every order, with the site's own rounding ([`fillExactly`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Fills.lean#L280)). Rules in which warding or insanity counts against a build, such as an EP maximum, are split in two at the point where the site stops counting them ([`ruleSets`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Asks.lean#L118)).
+
+**Arithmetic.** The checker computes in whole numbers, so its own ceilings have no rounding error. The site's arithmetic is modelled as it is, with every sum and product rounded to a double ([`rnd`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Float.lean#L24)) and every slot rounded down to 0.1, and the bounds for it are part of the proof ([`slot_bounds`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Bounds.lean#L290)). Exchanges and fingerprints do not occur.
+
+**What it covers.** All 19 test searches have a certificate that the checker accepts. The times are from a cloud machine with 4 cores at 2.3 GHz, not from the laptop above:
 
 | Search | Best goal | Cases | Size | Solving and writing | Checking |
 |---|---|---|---|---|---|
-| (no options) | 101.3 | 1,602 | 285 KB | 1.6 s | 1.7 s |
-| `--insanity 1` | 111.2 | 2,030,698 | 76 MB | 10.5 s | 56 s |
-| `--shields` | 142 | 33,095 | 1.9 MB | 2.2 s | 2.4 s |
-| `--goal Defense --min Power=100 Haste=100` | 1798.9 | 27,349 | 640 KB | 1.8 s | 1.4 s |
-| `--goal Power` | 290 | 8 | 1 KB | 1.0 s | 1.5 s |
-| `--level 100` | 167.1 | 4 | 1 KB | 0.7 s | 0.9 s |
-| `--goal Power=2 Defense=0.1` | 569.04 | 8 | 1 KB | 1.1 s | 1.5 s |
-| `--bounty --max Size=250` | 101.3 | 1,602 | 298 KB | 1.8 s | 1.9 s |
-| `--tier Grand` | 53.1 | 3,111 | 214 KB | 2.1 s | 1.7 s |
+| (no options) | 101.3 | 15,282 | 275 KB | 1.1 s | 2.2 s |
+| `--level 100` | 167.1 | 4 | 1 KB | 0.5 s | 0.6 s |
+| `--goal Power` | 290 | 13 | 1 KB | 0.8 s | 1.2 s |
+| `--goal Power=2 Defense=0.1` | 569.04 | 8 | 1 KB | 0.8 s | 1.4 s |
+| `--bounty --max Size=250` | 101.3 | 16,732 | 308 KB | 1.2 s | 2.3 s |
+| `--tier Grand` | 53.1 | 6,712 | 128 KB | 1.1 s | 5.6 s |
+| `--goal Defense --min Power=100 Haste=100` | 1798.9 | 4,466 | 77 KB | 0.9 s | 1.4 s |
+| `--shields` | 142 | 22,929 | 450 KB | 1.2 s | 2.7 s |
+| `--class-gear` | 116 | 114,133 | 1.9 MB | 2.7 s | 5.2 s |
+| `--warded` | 121.7 | 36,075 | 805 KB | 2.6 s | 6.1 s |
+| `--drawback` | 180.1 | 518,401 | 9.1 MB | 1.7 s | 2.7 s |
+| `--insanity 1` | 111.2 | 262,059 | 4.2 MB | 1.9 s | 5.4 s |
+| `--insanity 3` | 130.1 | 359,469 | 6.2 MB | 2.9 s | 12 s |
+| `--insanity 5` | 130.1 | 583,392 | 10 MB | 5.6 s | 23 s |
+| `--shields --class-gear --drawback --warded` | 213.4 | 468,248 | 7.8 MB | 7.5 s | 28 s |
+| `--shields --class-gear --drawback --insanity 5` | 261.1 | 5,371,923 | 80 MB | 87 s | 220 s |
+| `--goal EP` | 1261.37 | 279 | 4 KB | 1.0 s | 16 s |
+| `--goal EP --max Dexterity=150 Size=150 Range=150 Haste=150 Resistance=150 Regeneration=150 Pierce=150` | 1261.37 | 31,610 | 623 KB | 5.1 s | 39 s |
+| `--curve` | 20 ceilings | 927,580 | 16 MB | 7.0 s | 61 s |
 
-The other ten have none, and the solver says why:
+Beyond these, 120 random questions mixed goals, minimums, maximums, levels, class gear, magics, forced items, drawback, insanity and warding, with 60 seconds each on one thread. 16 of them were not valid questions, and in four more the search itself did not finish. For the other 100, the solver wrote 90 certificates, and the checker accepted all 90. For ten, the time ran out while writing.
 
-- **Too close.** The two searches with `--goal EP`, and those with only `--drawback`, `--insanity 3` or `--insanity 5`, end with "too close to the next one". A certificate counts the stats of a slot before the site rounds them down, so a build that falls short of a rule by less than that rounding cannot be excluded. The search goes through such builds one by one, and certificates have no step for that yet.
-- **Not covered.** Class gear and `--force` are not part of the rules in Lean. With `--warded`, warding lowers the insanity that counts, and the bounds in the proof do not allow for that.
-- **No single answer.** `--curve` compares ceilings and finds no build.
+**What is not covered.** A certificate covers the goal, not the choice by EP among builds that tie. With class gear, Spirit gear is taken to have its full strength, as in the search. Writing a certificate can take much longer than finding the answer, and it has to finish within the time given with `--time`. If it does not, the solver says so, and the answer is as proven as before, but only by the C++ code. The long example at the top of this file is such a search: after eight minutes, the certificate was still at its first pass over the pieces.
 
-These searches are as proven as before, but only by the C++ code. A certificate covers the goal, not the choice by EP among builds that tie.
-
-**What is still taken for granted.** The rules in [`Rules.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Rules.lean), and the site's formulas and arithmetic in [`Site.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Site.lean) and [`Float.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Float.lean), have to say what is meant. No proof can show that. The programs that read the site's file and the certificate are not proved either ([`Read.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/Read.lean), [`File.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/proof/BuildProof/File.lean)), which is why the checker prints the question and the build as it understood them. Beyond that, the claim rests on Lean: its kernel for the proof, and its compiler and runtime for running the checker. The proof uses only the three standard axioms of Lean (`propext`, `Classical.choice`, `Quot.sound`). Three tests support the parts that cannot be proved:
+**What is still taken for granted.** The rules in [`Rules.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Rules.lean), and the site's formulas and arithmetic in [`Site.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Site.lean) and [`Float.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Float.lean), have to say what is meant. No proof can show that. The programs that read the site's file and the certificate are not proved either ([`Read.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Read.lean), [`File.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/File.lean)), which is why the checker prints the question and the answer as it understood them. Beyond that, the claim rests on Lean: its kernel for the proof, and its compiler and runtime for running the checker. The proof uses only the three standard axioms of Lean (`propext`, `Classical.choice`, `Quot.sound`). Three tests support the parts that cannot be proved:
 
 | Check | Result |
 |---|---|
 | Stats and EP of 1,300 builds scored by the site, against the formulas in Lean | Identical |
-| 24,000 random builds, about 44% of them allowed, judged by the rules in Lean and by the solver's [`check`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L126-L158) | Same verdict for all |
-| 14 altered copies of the default search's certificate: another goal, looser rules, lower prices, missing cases ([`tests/certificates.py`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/8617a54571db/tests/certificates.py#L21-L37)) | All refused |
+| 24,000 random builds, about 41% of them allowed, with class gear and forced items among them, judged by the rules in Lean and by the solver's [`check`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/ac3b0e252174/search.hpp#L126-L158) | Same verdict for all |
+| 22 altered copies of the default search's certificate: another claim, looser rules, lower prices, cases that are missing or refer to themselves ([`tests/certificates.py`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/tests/certificates.py#L29-L68)) | All refused |
 
-The second test first showed two differences. The solver's `check`, a last look at a finished build, does not object to an item in the wrong slot, or to a faction together with a modifier other than Atlantean. The rules in Lean do, and the search never makes such builds. The 24,000 builds contain neither.
+An earlier round of the second test showed two differences. The solver's `check`, a last look at a finished build, does not object to an item in the wrong slot, or to a faction together with a modifier other than Atlantean. The rules in Lean do, and the search never makes such builds. The 24,000 builds contain neither.
 
 ## Versions
 
@@ -562,7 +577,7 @@ This runs the 19 searches in `tests/searches.json` and checks the answers, then 
 
 `tests/against_python.py` runs random searches on the full item list with both solvers, and has the Python solver's own rule checker accept every build.
 
-`tests/certificates.py` has the checker confirm the certificates of eight test searches and refuse altered ones. It needs `make proof` first.
+`tests/certificates.py` has the checker confirm the certificates of the test searches and of five more questions, and refuse altered ones. It takes several minutes and needs `make proof` first. The search `everything` only runs if it is named, because its certificate has 80 MB.
 
 `./ao_solver --verify FILE` checks the stat math against builds that the site scored. The file with those builds is not included, because it is the site's data.
 
