@@ -63,7 +63,7 @@ The first run downloads the site's public item data and saves it next to the pro
 | `--insanity 2`, `--drawback 10`, `--warded` | Allow some insanity or drawback; let warding cancel insanity |
 | `--force NAME`, `--ban NAME` | Items that must or must not be used |
 | `--tier Grand` | Best jewel tier |
-| `--time 900` | Seconds to spend before settling for the best build so far (default 600) |
+| `--time 900` | Seconds to spend in all, on the search, the ceilings and the certificate, before settling for the best build so far (default 600) |
 | `--curve` | How the goal's ceiling falls as the EP rule gets stricter |
 | `--certificate FILE` | Also write a proof of the answer, for [the checker in Lean](#a-proof-checked-in-lean) |
 
@@ -303,7 +303,7 @@ VERIFIED: the build is allowed, and no allowed build has a goal above 101.3
 
 Beyond these, 120 random questions mixed goals, minimums, maximums, levels, class gear, magics, forced items, drawback, insanity and warding, with 60 seconds each on one thread. 16 of them were not valid questions, and in four more the search itself did not finish. For the other 100, the solver wrote 90 certificates, and the checker accepted all 90. For ten, the time ran out while writing.
 
-**What is not covered.** A certificate covers the goal, not the choice by EP among builds that tie. With class gear, Spirit gear is taken to have its full strength, as in the search. Writing a certificate can take much longer than finding the answer, and it has to finish within the time given with `--time`. If it does not, the solver says so, and the answer is as proven as before, but only by the C++ code. One such search is aledeph's bounty: after eight minutes, the certificate was still at its first pass over the pieces.
+**What is not covered.** A certificate covers the goal, not the choice by EP among builds that tie. With class gear, Spirit gear is taken to have its full strength, as in the search. Writing a certificate can take much longer than finding the answer, and it has to finish within what the search leaves of the time given with `--time`. If it does not, the solver says so, and the answer is as proven as before, but only by the C++ code. One such search is aledeph's bounty: after eight minutes, the certificate was still at its first pass over the pieces.
 
 **What is still taken for granted.** The rules in [`Rules.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Rules.lean), and the site's formulas and arithmetic in [`Site.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Site.lean) and [`Float.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Float.lean), have to say what is meant. No proof can show that. The programs that read the site's file and the certificate are not proved either ([`Read.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/Read.lean), [`File.lean`](https://github.com/ArcaneGlassBeam/Universal-Build-Solver/blob/0120c3a34f5b/proof/BuildProof/File.lean)), which is why the checker prints the question and the answer as it understood them. Beyond that, the claim rests on Lean: its kernel for the proof, and its compiler and runtime for running the checker. The proof uses only the three standard axioms of Lean (`propext`, `Classical.choice`, `Quot.sound`). Three tests support the parts that cannot be proved:
 

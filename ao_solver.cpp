@@ -185,7 +185,8 @@ These add to whichever rules are in use:
   --warded                    warding cancels insanity before that limit (which is then 0 if not given)
   --force NAME --ban NAME     items that must or must not be used; part of a name is enough
   --tier Grand                best jewel tier you can get
-  --time 900                  seconds to spend before settling for the best build found so far (default 600)
+  --time 900                  seconds to spend in all, on the search, the ceilings and the certificate, before
+                              settling for the best build found so far (default 600)
   --curve                     ceiling on the goal as the EP rule gets stricter
   --data FILE                 use this equipment .bin instead of downloading it
   --refresh                   re-download the site's data after an update
@@ -394,16 +395,21 @@ static void save(const std::string& file, const std::vector<Certificate>& all) {
     std::printf("\nCertificate: %s (%ld cases, %ld sets of prices, %.0f KB)\n", file.c_str(), cases, prices, double(text.size()) / 1000);
 }
 
+/// The seconds from now to `end`, or 0 if it has passed.
+static double left(Clock::time_point end) { return std::max(0.0, std::chrono::duration<double>(end - Clock::now()).count()); }
+
 /// Works out many ceilings at once, one per thread. As text, because one that ran out of time has to say so.
+/// All of them have to be done by `end`, so each gets a fair share of the time that is left when it starts.
 /// `proofs`: also proves them. Then they are rounded up, because a proof is about the number that is shown.
-static std::vector<std::string> ceilings(const Engine& eng, const std::vector<Ask>& asks, int threads, double seconds, const std::string& before, std::vector<Certificate>* proofs = nullptr) {
+static std::vector<std::string> ceilings(const Engine& eng, const std::vector<Ask>& asks, int threads, Clock::time_point end, const std::string& before, std::vector<Certificate>* proofs = nullptr) {
     std::vector<std::string> out(asks.size());
     if (proofs) proofs->resize(asks.size());
     std::atomic<size_t> next{0};
     auto work = [&] { for (size_t k; (k = next++) < asks.size();) {
-        bool late = false; auto top = ceiling(eng, asks[k], 1, seconds, &late);
+        const auto due = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(left(end) * std::min(1.0, double(threads) / double(asks.size() - k))));
+        bool late = false; auto top = ceiling(eng, asks[k], 1, left(due), &late);
         if (proofs) {
-            Certifier c(eng, asks[k], seconds);
+            Certifier c(eng, asks[k], left(due));
             if (top) *top = std::ceil(*top * 100 - 1e-6) / 100;
             (*proofs)[k] = top ? c.at_most(Frac::make(std::llround(*top * 100), 100)) : c.impossible();
         }
@@ -434,6 +440,7 @@ int main(int argc, char** argv) {
     Ask ask = read_ask(eng, args);
     std::printf("AO Gear data %s, %zu items\n", eng.version.c_str(), eng.items.size());
     std::string goal = describe(eng, ask);
+    const auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));   // one limit for everything below
     auto finish = [&] {
         if (args.has("stats"))
             std::printf("\n%.1f ms | full scans %ld, linear programs %ld, branches %ld, sets of pieces %ld, jewel steps %ld, unsure %ld, ways to fill %ld, scored %ld, refused %ld, accepted %ld\n",
@@ -448,17 +455,17 @@ int main(int argc, char** argv) {
         std::vector<Ask> asks; std::vector<int> at;
         for (int v = int(*ep) - 40; v < int(*ep) + 60; v += 5) { asks.push_back(ask); asks.back().low.set(EP, v); at.push_back(v); }
         std::vector<Certificate> proofs;
-        auto tops = ceilings(eng, asks, threads, seconds, goal + " up to ", args.has("certificate") ? &proofs : nullptr);
+        auto tops = ceilings(eng, asks, threads, end, goal + " up to ", args.has("certificate") ? &proofs : nullptr);
         for (size_t k = 0; k < at.size(); k++) std::printf("  EP %d: %s\n", at[k], tops[k].c_str());
         if (args.has("certificate")) save(args.one("certificate"), proofs);
         return finish();
     }
     auto certify = [&](const Answer& ans) {
-        Certifier c(eng, ask, seconds); Certificate none; none.problem = "the answer is not proven";
+        Certifier c(eng, ask, left(end)); Certificate none; none.problem = "the answer is not proven";
         save(args.one("certificate"), {!ans.proven ? none : ans.found ? c.best(ans.build) : c.impossible()});
     };
     std::printf("Searching...\n"); std::fflush(stdout);
-    Answer ans = best_build(eng, ask, seconds, threads, [](const std::string& s) { std::puts(s.c_str()); std::fflush(stdout); });
+    Answer ans = best_build(eng, ask, left(end), threads, [](const std::string& s) { std::puts(s.c_str()); std::fflush(stdout); });
     if (!ans.found) {
         if (ans.proven) std::printf("\nNo build can meet these rules (proven).\n");
         else std::printf("\nRan out of time before finding a build, so there may still be one (goal at most %.2f). Try a higher --time.\n", ans.bound);
@@ -486,7 +493,7 @@ int main(int argc, char** argv) {
     if (!ask.shields) test("shields allowed", [](Ask& a) { a.shields = true; });
     if (!ask.class_gear) test("class / Arcanium gear allowed", [](Ask& a) { a.class_gear = true; });
     if (ask.drawback == 0) test("drawback allowed", [](Ask& a) { a.drawback = INF; });
-    auto tops = ceilings(eng, asks, threads, seconds, goal + " ");
+    auto tops = ceilings(eng, asks, threads, end, goal + " ");
     std::printf("\nDROP ONE RULE (ceiling before the site's per-slot rounding)\n");
     for (size_t k = 0; k < asks.size(); k++) std::printf("  %s: %s\n", labels[k].c_str(), tops[k].c_str());
     return finish();

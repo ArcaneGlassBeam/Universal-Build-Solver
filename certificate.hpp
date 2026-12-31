@@ -175,7 +175,7 @@ public:
     Part(Certifier& c, const std::vector<Rule>& r) : top(c), eng(c.eng), ask(c.ask), rules(r), K(int(r.size())) {}
     bool write() {
         make_pieces(); make_jewels();
-        if (!first_step()) return false;
+        if (top.late() || !first_step()) return false;
         std::vector<size_t> roots;
         for (int k = 0; k < 4; k++) {
             auto l = places(ask.shields, k & 1, k >> 1);
@@ -305,6 +305,7 @@ private:
         std::vector<int> gifts = eng.missing;               // what Atlantean can give
         if (std::find(gifts.begin(), gifts.end(), POW) == gifts.end()) gifts.insert(gifts.begin(), POW);
         for (auto& [lv, items] : at) {
+            if (top.late()) return;
             std::vector<Sum> enchants(1), mods, factions, gives; // enchant 0: none
             for (size_t e = 0; e < eng.enchants.size(); e++) enchants.emplace_back(eng.enchant_stats(int(e), lv));
             for (size_t m = 0; m < eng.mods.size(); m++) mods.push_back(int(m) == eng.imbued ? Sum() : Sum(eng.modifier_stats(int(m), {}, lv)));
@@ -439,7 +440,7 @@ private:
     bool first_step() {
         if (std::all_of(rules[0].times, rules[0].times + NS, [](i64 x) { return !x; })) { // no goal. The rule that is hardest to meet will do
             double least = INFINITY; int best = 0;
-            for (int k = 1; k < K && least > 0; k++) {
+            for (int k = 1; k < K && least > 0 && !top.late(); k++) {
                 swap(k);
                 const double left = double(price_all()), gap = left > 0 ? left / (double(first[0]) * scale[0]) : 0;
                 if (gap < least) least = gap, best = k;
