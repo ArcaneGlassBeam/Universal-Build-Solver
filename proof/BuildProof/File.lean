@@ -85,7 +85,7 @@ def worn : Words Worn := do
 
 def header : Words Header := do
   expect "certificate"
-  if (← nat) ≠ 3 then throw "this certificate has another format"
+  if (← nat) ≠ 4 then throw "this certificate has another format"
   let version ← field "data" word
   let level ← field "level" nat
   let limit : Words (Stat × Rat) := do return (← stat, ← fraction)
@@ -112,62 +112,60 @@ def row (K : Nat) : Words (Row K) := do
   for _ in [0:K] do out := out.push (← int)
   if h : out.size = K then return ⟨out, h⟩ else throw "a row is too short"
 
-/-- `p`: prices, `x`: prices that close the case, `w`: a piece is worn, `d`: nothing is left for a slot, `u`: a known case,
-`l`: the last slot, `f`: the sockets of a piece, `o`: one that the lanes leave, `r`: the lanes close the rest. -/
-partial def tree (K : Nat) : Words (Tree K) := do
+/-- `p`: prices, `x`: prices that close the case, `w`: a piece is worn, `b`: the same, and it is worth it to look at both cases
+at the same time, `u`: known jewels, `l`: the last slot, `s`: a way to fill it that the prices leave, `f`: the sockets of a
+piece, `o`: a way to fill them, `r`: nothing is left. -/
+partial def tree : Words Tree := do
   match ← word with
-  | "p" => return .price (← row K) (← tree K)
-  | "x" => return .price (← row K) .rest
-  | "w" => return .wear (← nat) (← tree K) (← tree K)
-  | "d" => return .done (← nat)
+  | "p" => return .price (← nat) (← tree)
+  | "x" => return .price (← nat) .rest
+  | "w" => return .wear (← nat) (← nat) (← tree) (← tree)
+  | "b" => return .fork (← tree)
   | "u" => return .use (← nat)
-  | "l" => return .last (← times nat) (← tree K)
-  | "f" => return .fill (← nat) (← flag) (← times nat) (← tree K)
-  | "o" => return .one (← tree K) (← tree K)
+  | "l" => return .last (← times nat) (← tree)
+  | "s" => return .set (← times nat) (← tree) (← tree)
+  | "f" => return .fill (← nat) (← flag) (← times nat) (← tree)
+  | "o" => return .row (← tree) (← tree)
   | "r" => return .rest
   | w => throw s!"unknown step {w}"
+
+def count (K : Nat) : Words (Count K) := do
+  let rule ← nat
+  if h : rule < K then return ⟨⟨rule, h⟩, ← int, ← int, ← int⟩ else throw s!"there is no rule {rule}"
 
 /-- `p`, `x`: as above, `g`: with a jewel and without it. -/
 partial def gems (K : Nat) : Words (Gems K) := do
   match ← word with
-  | "p" => return .price (← row K) (← gems K)
-  | "x" => return .price (← row K) .stop
+  | "p" => return .price (← row K) (← times (count K)) (← gems K)
+  | "x" => return .price (← row K) (← times (count K)) .stop
   | "g" => return .gem (← nat) (← gems K) (← gems K)
   | w => throw s!"unknown step {w}"
 
-def group : Words Group := do
-  match ← nat with
-  | 0 => return .chest
-  | 1 => return .legs
-  | 2 => return .shield
-  | 3 => return .amulet
-  | 4 => return .helmet
-  | 5 => return .other
-  | n => throw s!"there is no group {n}"
-
-def step (K : Nat) : Words (Known K × Step K) := do
-  let known : Known K := ⟨← field "case" (times do return (← nat, ← group)), ← row K, ← nat⟩
-  match ← word with
-  | "gems" => return (known, .gems (← gems K))
-  | "pieces" => return (known, .cases (← tree K))
-  | w => throw s!"unknown case {w}"
-
-def piecework (K : Nat) : Words (Piecework K) := do
+def piecework (d : Site) (K : Nat) : Words (Piecework K) := do
   if (← field "rules" nat) ≠ K then throw s!"there are {K} rules, but the certificate has another number of prices"
-  let price ← field "prices" (row K)
+  let price ← field "first" (row K)
   expect "best-pieces"
-  let top : Table Int := ⟨← int, ← int, ← int, ← int, ← int, ← int⟩
-  return ⟨price, top.get, ← field "slack" int, ← field "filters" (times (row K)), ← field "lanes" (times (row K)), ← field "cases" (times (step K))⟩
+  let chest ← int
+  let legs ← int
+  let shield ← int
+  expect "best-accessories"
+  let key : Words Nat := do return ((← maybe nat).bind (d.items[·]?)).elim 0 keyOf
+  let m1 ← int
+  let f1 ← key
+  let m2 ← int
+  let f2 ← key
+  return { price, chest, legs, shield, accessories := ⟨f1, f2, m1, m2, ← int⟩, slack := ← field "slack" int,
+           prices := (← field "prices" (times (row K))).toArray, jewels := ← field "jewels" (times do return (⟨← row K, ← nat⟩, ← gems K)), tree := ← field "pieces" tree }
 
-def parts : (sets : List (List Rule)) → Words (Parts sets)
+def parts (d : Site) : (sets : List (List Rule)) → Words (Parts sets)
   | [] => return ()
-  | r :: l => return (← piecework r.length, ← parts l)
+  | r :: l => return (← piecework d r.length, ← parts d l)
 
 def certificate (d : Site) (a : Ask) (top : Option Rat) : Words (Certificate d a top) := do
   let always ← field "always" flag
   let sets := ruleSets d a top always
   if (← field "parts" nat) ≠ sets.length then throw s!"there are {sets.length} sets of rules, but the certificate has another number of parts"
-  let out ← parts sets
+  let out ← parts d sets
   expect "end"
   return ⟨always, out⟩
 

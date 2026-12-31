@@ -3,7 +3,7 @@
     make && make proof
     python3 tests/certificates.py [--data FILE] [NAME...]
 
-The names are those in searches.json and in MORE below. Left out, it takes all but "everything", whose certificate has 80 MB.
+The names are those in searches.json and in MORE below. Left out, it takes all of them.
 """
 import argparse
 import json
@@ -17,6 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHECKER = HERE.parent / "proof/.lake/build/bin/check_proof"
 HUGE = 10**12
+ALTER = "default", "everything"                             # between them they have every kind of step
 MORE = {
     "impossible": "--min Size=300 --max Size=250",
     "max_ep": "--min Defense=1000 Dexterity=200 Size=200 EP=1100 --max EP=1110",
@@ -48,24 +49,29 @@ def altered(text):
     yield "the same, with the slack corrected", number("slack", -1, number("best-pieces", -1))
     yield "less slack", number("slack", -1)
     yield "the end missing", text[:len(text) // 2]
-    # the cases: "case", the open slots, what the decided ones bring (a number per rule), free sockets, "pieces" or "gems", the steps
-    head, *cases = re.split(r"(?=\ncase )", text.removesuffix("\nend\n"))
+    # the prices, a line per row, then the jewels, then the tree of cases in one line. What the letters mean is in proof/BuildProof/File.lean
+    head, tree = text.rsplit("\npieces", 1)
+    zero = " 0" * int(re.search(r"\brules (\d+)", text)[1])
 
-    def case(k, steps=None, base=None):
-        words = cases[k].split()
-        at = 2 + 2 * int(words[1]); kind = next(i for i, w in enumerate(words) if w in ("pieces", "gems"))
-        if base is not None:
-            words[at:kind - 1] = [str(int(x) + base) for x in words[at:kind - 1]]
-        return head + "".join(cases[:k]) + "\n" + " ".join(words if steps is None else words[:kind + 1] + [steps]) + "".join(cases[k + 1:]) + "\nend\n"
-    last = len(cases) - 1
-    used = int(re.search(r" u (\d+)", text)[1])
-    yield "a last case that uses itself", case(last, f"u {last}")
-    yield "a last case without a reason", case(last, "d 0")
-    yield "a last case closed by no prices", case(last, "l 0 r")
-    yield "a last case closed by prices of 0", case(last, "x " + "0 " * int(re.search(r"\brules (\d+)", text)[1]))
-    yield "a last case for less than all builds", case(last, base=-1)
-    yield "a used case that claims more than it proves", case(used, base=HUGE)
-    yield "one case fewer", head + "".join(cases[:last]) + "\nend\n"
+    def last(step, new, text=tree):
+        """The last step of that kind, with other numbers."""
+        found = [*re.finditer(rf"(?<= {step} )[\d ]*\d", text)]
+        return text if not found else text[:found[-1].start()] + new(found[-1][0].split()) + text[found[-1].end():]
+
+    def row(k, change):
+        lines = head.split("\n"); at = next(i for i, l in enumerate(lines) if l.startswith("prices ")) + 1 + k
+        return "\n".join(lines[:at] + [change(lines[at])] + lines[at + 1:]) + "\npieces" + tree
+    closing = int(re.findall(r" x (\d+)", tree)[-1])
+    yield "no cases", head + "\npieces r\nend\n"
+    yield "a case closed by prices of 0", row(closing, lambda _: zero)
+    yield "a price below 0", row(closing, lambda l: re.sub(r"\d+$", "-1", l))
+    yield "a last slot without the ways to fill it", head + "\npieces" + last("l", lambda n: "0")
+    yield "a slot that is not there", head + "\npieces" + last("w", lambda n: f"{HUGE} {n[1]}")
+    yield "branches without a reason", head + "\npieces" + re.sub(r"(?<= w )(\d+ \d+) x \d+", r"\1 r", tree)
+    yield "sockets without the ways to fill them", head + "\npieces" + re.sub(r"(?<= f )(\d+ \d+) \d[\d ]*(?= )", r"\1 0", tree)
+    yield "a known problem that claims more than it proves", re.sub(r"(?<=\njewels )(\d+\s+)-?\d+", lambda m: m[1] + str(HUGE), text)
+    yield "another known problem", head + "\npieces" + re.sub(r"(?<= u )\d+", "0", tree)
+    yield "a known problem that is not there", head + "\npieces" + last("u", lambda n: str(HUGE))
 
 
 def main():
@@ -84,18 +90,20 @@ def main():
             ok = run.returncode == 0 and bool(said) and all(x.startswith("VERIFIED") for x in said)
             return ok, f"{len(said)} claims, the last one {said[-1]}" if len(said) > 1 else said[0] if said else "no verdict"
 
-        for name in a.names or [n for n in args if n != "everything"]:
+        for name in a.names or args:
             file.unlink(missing_ok=True)
             run = subprocess.run([HERE.parent / "ao_solver", "--data", a.data, "--certificate", file, *args[name]], capture_output=True, text=True)
             ok, said = verdict() if file.exists() else (False, (run.stdout + run.stderr).strip().splitlines()[-1])
             wrong += not ok
             print(f"{name:12} {'ok   ' if ok else 'WRONG'} {said}", flush=True)
-            if name == "default" and ok:
+            if name in ALTER and ok:
                 right = file.read_text()
                 for what, text in altered(right):
+                    if text == right:
+                        continue                            # there is nothing of that kind in it
                     file.write_text(text)
                     ok, said = verdict()
-                    ok = not ok and text != right
+                    ok = not ok
                     wrong += not ok
                     print(f"  {'ok   ' if ok else 'WRONG'} {what}: {said}", flush=True)
     print(f"{wrong} wrong")

@@ -409,7 +409,7 @@ static std::vector<std::string> ceilings(const Engine& eng, const std::vector<As
         const auto due = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(left(end) * std::min(1.0, double(threads) / double(asks.size() - k))));
         bool late = false; auto top = ceiling(eng, asks[k], 1, left(due), &late);
         if (proofs) {
-            Certifier c(eng, asks[k], left(due));
+            Certifier c(eng, asks[k], left(due), 1);
             if (top) *top = std::ceil(*top * 100 - 1e-6) / 100;
             (*proofs)[k] = top ? c.at_most(Frac::make(std::llround(*top * 100), 100)) : c.impossible();
         }
@@ -461,7 +461,7 @@ int main(int argc, char** argv) {
         return finish();
     }
     auto certify = [&](const Answer& ans) {
-        Certifier c(eng, ask, left(end)); Certificate none; none.problem = "the answer is not proven";
+        Certifier c(eng, ask, left(end), threads); Certificate none; none.problem = "the answer is not proven";
         save(args.one("certificate"), {!ans.proven ? none : ans.found ? c.best(ans.build) : c.impossible()});
     };
     std::printf("Searching...\n"); std::fflush(stdout);

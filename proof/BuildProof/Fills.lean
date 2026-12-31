@@ -1,4 +1,5 @@
-import BuildProof.Pieces
+import BuildProof.Wants
+import BuildProof.Closed
 /-!
 # Filling the sockets
 
@@ -12,11 +13,13 @@ namespace BuildProof
 
 variable {K : Nat}
 
-/-- A jewel with its stats in tenths and with what it brings for each rule. -/
+/-- A jewel with its stats in tenths and with what it brings for each rule. `has`: which of the stats that Atlantean can
+give it has, one bit for each. -/
 structure Stone (K : Nat) where
   jewel : Jewel
   stats : Vector Int 12
   row : Row K
+  has : Nat
 
 /-- What the fills depend on. `stones`: the jewels that can be part of a build that is good enough. -/
 structure Setup (K : Nat) where
@@ -28,118 +31,9 @@ structure Setup (K : Nat) where
 
 def Stone.lacks (x : Stone K) (avoid : Option Stat) : Bool := avoid.all fun s => x.stats[s] = 0
 
-/-! ## Jewels that a piece needs -/
-
-/-- The jewels that bring some of these stats, without those that others beat. -/
-def picks (stones : List (Stone K)) (needs : List Stat) (avoid : Option Stat) : List (Stone K) :=
-  thin (fun y x => needs.all (fun s => x.stats[s] = 0 || y.stats[s] ≠ 0) && x.row.atMost y.row)
-    (stones.filter fun x => x.lacks avoid && needs.any fun s => x.stats[s] ≠ 0)
-
-/-- All ways to get the stats `needs` from jewels: how many sockets are left, and what the piece brings then. `far`: is
-this hopeless? -/
-def expand (l : List (Stone K)) (far : Row K → Nat → Bool) : Nat → List Stat → Row K → List (Nat × Row K)
-  | n, [], r => [(n, r)]
-  | 0, _ :: _, _ => []
-  | n + 1, s :: needs, r => l.flatMap fun x =>
-    if x.stats[s] = 0 then [] else
-    let r := r.add x.row
-    if far r n then [] else expand l far n (needs.filter fun t => x.stats[t] = 0) r
-
-/-- The candidates that a piece makes. `chosen`: the jewels that can get it what it needs, which is what `picks` gives. -/
-def Make.cands (chosen : List (Stone K)) (far : Row K → Nat → Bool) (m : Make K) : List (Cand K) :=
-  let cand (x : Nat × Row K) : Cand K := ⟨some m.family, m.ability, x.1, x.2, some m⟩
-  match m.needs with
-  | [] => [cand (m.sockets, m.row)]
-  | needs => (thin (fun y x => x.1 ≤ y.1 && x.2.atMost y.2) (expand chosen far m.sockets needs m.row)).map cand
-
 /-- `l` are jewels that can be on this piece, at most `n` of them, and together with `row` they bring `r`. -/
 def Fits (stones : List (Stone K)) (avoid : Option Stat) (r row : Row K) (n : Nat) (l : List (Stone K)) : Prop :=
   (∀ x ∈ l, x ∈ stones ∧ x.lacks avoid = true) ∧ l.length ≤ n ∧ ∀ i : Fin K, r[i] ≤ row[i] + (l.map (·.row[i])).sum
-
-theorem pick_spec {stones : List (Stone K)} {needs : List Stat} {avoid : Option Stat} {x : Stone K} (hx : x ∈ stones) (ha : x.lacks avoid = true)
-    {s : Stat} (hs : s ∈ needs) (h0 : x.stats[s] ≠ 0) :
-    ∃ y ∈ picks stones needs avoid, (∀ t ∈ needs, x.stats[t] ≠ 0 → y.stats[t] ≠ 0) ∧ ∀ i : Fin K, x.row[i] ≤ y.row[i] := by
-  obtain ⟨y, h1, h2⟩ := thin_spec (better := fun y x : Stone K => needs.all (fun s => x.stats[s] = 0 || y.stats[s] ≠ 0) && x.row.atMost y.row)
-    (fun x => by
-      simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq]
-      exact ⟨fun s _ => Decidable.em _, atMost_iff.mpr fun _ => Int.le_refl _⟩)
-    (fun x y z h1 h2 => by
-      simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at *
-      refine ⟨fun s hs => ?_, atMost_iff.mpr fun i => Int.le_trans (atMost_iff.mp h2.2 i) (atMost_iff.mp h1.2 i)⟩
-      rcases h2.1 s hs with h | h
-      · exact .inl h
-      · rcases h1.1 s hs with h' | h'
-        · exact absurd h' h
-        · exact .inr h')
-    (stones.filter fun x => x.lacks avoid && needs.any fun s => x.stats[s] ≠ 0)
-    (List.mem_filter.mpr ⟨hx, by simp only [ha, Bool.true_and, List.any_eq_true, decide_eq_true_eq]; exact ⟨s, hs, h0⟩⟩)
-  simp only [Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h2
-  exact ⟨y, h1, fun t ht h => (h2.1 t ht).resolve_left h, atMost_iff.mp h2.2⟩
-
-theorem expand_spec {stones : List (Stone K)} {all : List Stat} {avoid : Option Stat} {far : Row K → Nat → Bool} {r : Row K}
-    (hf : ∀ row n, far row n = true → ∀ l, ¬ Fits stones avoid r row n l) {n : Nat} {needs : List Stat} (sub : ∀ s ∈ needs, s ∈ all)
-    {row : Row K} {l : List (Stone K)} (h : Fits stones avoid r row n l) (hn : ∀ s ∈ needs, ∃ x ∈ l, x.stats[s] ≠ 0) :
-    ∃ y ∈ expand (picks stones all avoid) far n needs row, ∃ l, Fits stones avoid r y.2 y.1 l := by
-  induction n generalizing needs row l with
-  | zero =>
-    match needs with
-    | [] => exact ⟨_, by unfold expand; exact List.mem_cons_self, l, h⟩
-    | s :: _ =>
-      obtain ⟨x, hx, -⟩ := hn s (by simp)
-      have := List.length_pos_of_mem hx
-      have := h.2.1; omega
-  | succ n ih =>
-    match needs with
-    | [] => exact ⟨_, by unfold expand; exact List.mem_cons_self, l, h⟩
-    | s :: needs =>
-      obtain ⟨x, hx, h0⟩ := hn s (by simp)
-      obtain ⟨k, hk⟩ := List.getElem?_of_mem hx
-      obtain ⟨h1, h2⟩ := h.1 x hx
-      obtain ⟨y, y1, y2, y3⟩ := pick_spec h1 h2 (sub s (by simp)) h0
-      have less : Fits stones avoid r (row.add y.row) n (l.eraseIdx k) := by
-        refine ⟨fun z hz => h.1 z (List.mem_of_mem_eraseIdx hz), ?_, fun i => ?_⟩
-        · have := h.2.1
-          have hlt := (List.getElem?_eq_some_iff.mp hk).1
-          rw [List.length_eraseIdx, ite_eq_left hlt]; omega
-        · have := h.2.2 i
-          rw [sum_eraseIdx (f := (·.row[i])) hk] at this
-          have := y3 i
-          rw [Row.add_get]; omega
-      obtain ⟨z, z1, z2⟩ := ih (needs := needs.filter fun t => y.stats[t] = 0) (fun t ht => sub t (by simp [(List.mem_filter.mp ht).1])) less fun t ht => by
-        obtain ⟨t1, t2⟩ := List.mem_filter.mp ht
-        have t2 := of_decide_eq_true t2
-        obtain ⟨u, u1, u2⟩ := hn t (by simp [t1])
-        rcases mem_eraseIdx hk u1 with rfl | u1
-        · exact absurd t2 (y2 t (sub t (by simp [t1])) u2)
-        · exact ⟨u, u1, u2⟩
-      refine ⟨z, ?_, z2⟩
-      unfold expand
-      refine List.mem_flatMap.mpr ⟨y, y1, ?_⟩
-      rw [ite_eq_right (y2 s (sub s (by simp)) h0)]
-      dsimp only
-      rw [ite_eq_right fun e => hf _ _ e _ less]
-      exact z1
-
-/-- Every way to fill a piece is a way to fill one of its candidates. -/
-theorem cands_spec {stones : List (Stone K)} {far : Row K → Nat → Bool} {r : Row K} {m : Make K}
-    (hf : ∀ row n, far row n = true → ∀ l, ¬ Fits stones m.avoid r row n l) {l : List (Stone K)} (h : Fits stones m.avoid r m.row m.sockets l)
-    (hn : ∀ s ∈ m.needs, ∃ x ∈ l, x.stats[s] ≠ 0) :
-    ∃ c ∈ m.cands (picks stones m.needs m.avoid) far, c.family = some m.family ∧ c.ability = m.ability ∧ c.make = some m ∧ ∃ l, Fits stones m.avoid r c.row c.sockets l := by
-  unfold Make.cands
-  dsimp only
-  split
-  · exact ⟨_, List.mem_cons_self, rfl, rfl, rfl, l, h⟩
-  · obtain ⟨y, h1, k, h2⟩ := expand_spec (all := m.needs) hf (fun _ h => h) h hn
-    obtain ⟨z, h3, h4⟩ := thin_spec (better := fun y x : Nat × Row K => x.1 ≤ y.1 && x.2.atMost y.2)
-      (fun x => by simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨Nat.le_refl _, atMost_iff.mpr fun _ => Int.le_refl _⟩)
-      (fun x y z h1 h2 => by
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at *
-        exact ⟨by omega, atMost_iff.mpr fun i => Int.le_trans (atMost_iff.mp h2.2 i) (atMost_iff.mp h1.2 i)⟩) _ h1
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h4
-    refine ⟨_, List.mem_map_of_mem h3, rfl, rfl, rfl, k, h2.1, Nat.le_trans h2.2.1 h4.1, fun i => ?_⟩
-    have := h2.2.2 i
-    have := atMost_iff.mp h4.2 i
-    dsimp only; omega
 
 /-! ## All ways to fill the sockets, with the bounds -/
 
@@ -176,6 +70,17 @@ theorem combos_spec {prune : Row K → Nat → Bool} {n : Nat} {l : List (Row K)
         dsimp only; rw [ite_eq_right hp]; exact h.2
     · obtain ⟨q, ys, h1, h2, h3⟩ := ih2 (fun y hy => (List.mem_cons.mp (hx y hy)).resolve_left fun e => h (e ▸ hy)) len
       exact ⟨q, ys, fun y hy => by simp [h1 y hy], h2, h3.imp (fun h => ⟨h.1, List.mem_append_right _ h.2⟩) id⟩
+
+/-- First jewels that have the stats a piece needs, and then any. `l`: the best jewels by their stats. -/
+def covers (l : List (Nat × Row K)) (rest : List (Row K)) (prune : Row K → Nat → Nat → Bool) : Nat → Nat → Row K → List (Row K)
+  | n, 0, r => combos (fun r n => prune r n 0) n rest r
+  | 0, _ + 1, _ => []
+  | n + 1, needs@(_ + 1), r =>
+    let first := needs &&& (needs ^^^ (needs - 1))
+    l.flatMap fun x => if x.1 &&& first = 0 then [] else
+      let r := r.add x.2
+      let needs := needs - (needs &&& x.1)
+      if prune r n needs then [] else covers l rest prune n needs r
 
 /-! ## All ways to fill the sockets, exactly -/
 
@@ -381,13 +286,10 @@ def demand (own : Option (List Nat)) (used : List Nat) (no : Bool) : Nat × Bool
   | none => ((distinct used).length, !no || used.isEmpty)
 
 /-- No class has more than two magics and fighting styles together. -/
-def clash (magics styles : Option (List Nat)) (l : List (Cand K)) (p : Cand K) : Bool := match p.ability with
-  | none => false
-  | some n =>
-    let all := n :: l.filterMap (·.ability)
-    let a := demand magics (all.filterMap (·.magic)) (all.any (·.noMagic))
-    let b := demand styles (all.filterMap (·.style)) (all.any (·.noStyle))
-    !(a.2 && b.2 && a.1 + b.1 ≤ 2)
+def clash (magics styles : Option (List Nat)) (all : List Ability) : Bool :=
+  let a := demand magics (all.filterMap (·.magic)) (all.any (·.noMagic))
+  let b := demand styles (all.filterMap (·.style)) (all.any (·.noStyle))
+  !(a.2 && b.2 && a.1 + b.1 ≤ 2)
 
 /-- Can someone with these magics and styles wear this? -/
 structure Able (magics styles : List Nat) (n : Ability) : Prop where
@@ -395,10 +297,6 @@ structure Able (magics styles : List Nat) (n : Ability) : Prop where
   magic : ∀ m ∈ n.magic, m ∈ magics
   noStyle : n.noStyle = true → styles = []
   style : ∀ s ∈ n.style, s ∈ styles
-
-/-- Is there a player who can wear all of these? -/
-def Agree (magics styles : Option (List Nat)) (l : List (Cand K)) : Prop :=
-  ∃ x y : List Nat, x.length + y.length ≤ 2 ∧ (∀ o ∈ magics, x = o) ∧ (∀ o ∈ styles, y = o) ∧ ∀ p ∈ l, ∀ n ∈ p.ability, Able x y n
 
 theorem demand_spec {own : Option (List Nat)} {used : List Nat} {no : Bool} {x : List Nat} (h1 : ∀ o ∈ own, x = o) (h2 : ∀ u ∈ used, u ∈ x)
     (h3 : no = true → x = []) : (demand own used no).2 = true ∧ (demand own used no).1 ≤ x.length := by
@@ -418,24 +316,15 @@ theorem demand_spec {own : Option (List Nat)} {used : List Nat} {no : Bool} {x :
       have := h3 rfl; subst this
       exact .inr (List.eq_nil_iff_forall_not_mem.mpr fun u hu => by simpa using h2 u hu)
 
-theorem clash_spec {magics styles : Option (List Nat)} {l : List (Cand K)} {p : Cand K} (h : clash magics styles l p = true) : ¬ Agree magics styles (p :: l) := by
-  rintro ⟨x, y, len, hx, hy, all⟩
+theorem clash_spec {magics styles : Option (List Nat)} {all : List Ability} (h : clash magics styles all = true) {x y : List Nat} (len : x.length + y.length ≤ 2)
+    (hx : ∀ o ∈ magics, x = o) (hy : ∀ o ∈ styles, y = o) (able : ∀ a ∈ all, Able x y a) : False := by
   unfold clash at h
-  split at h
-  · simp at h
-  next n hn =>
-  have able : ∀ a ∈ n :: l.filterMap (·.ability), Able x y a := fun a ha => by
-    rcases List.mem_cons.mp ha with rfl | ha
-    · exact all p (by simp) a hn
-    · obtain ⟨q, hq, e⟩ := List.mem_filterMap.mp ha
-      exact all q (by simp [hq]) a e
-  generalize n :: l.filterMap (·.ability) = as at *
-  obtain ⟨a1, a2⟩ := demand_spec (used := as.filterMap (·.magic)) (no := as.any (·.noMagic)) hx (fun u hu => by
+  obtain ⟨a1, a2⟩ := demand_spec (used := all.filterMap (·.magic)) (no := all.any (·.noMagic)) hx (fun u hu => by
     obtain ⟨a, ha, e⟩ := List.mem_filterMap.mp hu
     exact (able a ha).magic u e) fun e => by
     obtain ⟨a, ha, e⟩ := List.any_eq_true.mp e
     exact (able a ha).noMagic e
-  obtain ⟨b1, b2⟩ := demand_spec (used := as.filterMap (·.style)) (no := as.any (·.noStyle)) hy (fun u hu => by
+  obtain ⟨b1, b2⟩ := demand_spec (used := all.filterMap (·.style)) (no := all.any (·.noStyle)) hy (fun u hu => by
     obtain ⟨a, ha, e⟩ := List.mem_filterMap.mp hu
     exact (able a ha).style u e) fun e => by
     obtain ⟨a, ha, e⟩ := List.any_eq_true.mp e
@@ -448,23 +337,80 @@ theorem clash_spec {magics styles : Option (List Nat)} {l : List (Cand K)} {p : 
 /-- The rows of the jewels that don't bring this stat, and one for a socket that stays empty. -/
 def Setup.without (S : Setup K) (avoid : Option Stat) : List (Row K) := topRows (.zero :: (S.stones.filter (·.lacks avoid)).map (·.row))
 
-def Setup.world (S : Setup K) (need : Row K) (entries : Group → List (Entry K)) : World K :=
-  let any := Thunk.mk fun _ => S.without none
-  let one := Vector.ofFn fun s : Stat => Thunk.mk fun _ => S.without (some s)
-  { need, entries
-    gems := topRows (S.stones.map (·.row))
-    clash := clash S.magics S.styles
-    fill := fun exact c prune => match c.make with
-      | none => [c.row]
-      | some m => topRows <|
-        if exact then fillExactly S.site S.rules S.stones prune m
-        else combos prune c.sockets (match m.avoid with | none => any.get | some s => one[s].get) c.row }
+/-- The stats that Atlantean can give, which is what sets of stats are made of. -/
+def Setup.order (S : Setup K) : List Stat := S.site.missingOrder
 
-/-- With the right jewels, `c` brings exactly `r`. -/
-def Setup.Holds (S : Setup K) (c : Cand K) (r : Row K) : Prop := match c.make with
-  | none => r = c.row
-  | some m => ∃ l : List (Stone K), r = slotRow S.site S.rules (m.worn (l.map (·.jewel))) ∧ Fits S.stones m.avoid r m.row m.sockets l ∧
-      ∃ k, Fits S.stones m.avoid r c.row c.sockets k
+/-- The best jewels for each set of stats that they can have. -/
+def Setup.classes (S : Setup K) : Array (List (Row K)) :=
+  (Array.range (2 ^ S.order.length)).map fun k => topRows ((S.stones.filter (·.has = k)).map (·.row))
+
+/-- The best jewel with each set of stats. -/
+def tops (classes : Array (List (Row K))) (none_ : Int) (p : Row K) : Array Int := classes.map fun l => l.foldl (fun s r => max s (p.worth r)) none_
+
+/-- What the jewels of each kind of piece are worth. `plans`: the number of its table, the sockets, and the ways to share out what it needs. -/
+def jewelWorths (n : Nat) (classes : Array (List (Row K))) (none_ : Int) (avoids : Array Nat) (plans : Array (Nat × Nat × List (List Nat))) (p : Row K) : Array Int :=
+  let top := tops classes none_ p
+  let tables := avoids.map (atLeast n top none_)
+  plans.map fun x => Want.worth none_ x.2.1 x.2.2 (tables.getD x.1 #[])
+
+/-- The largest number that divides everything these bring for a rule. -/
+def commonStep (l : List (Row K)) : Row K := Vector.ofFn fun i => (l.foldl (fun g r => Nat.gcd g r[i].natAbs) 0 : Nat)
+
+/-- Everything in `l`, once. -/
+def once [BEq α] (l : Array α) : Array α := l.foldl (fun o x => if o.contains x then o else o.push x) #[]
+
+/-- `free`: what is `without` the stat that the piece avoids. -/
+def Setup.fill (S : Setup K) (classes : Array (List (Row K))) (gems free : List (Row K)) (m : Make K) (exact : Bool) (lanes : List (Int × Lane K)) : List (Row K) :=
+  topRows <| if exact then
+      let lanes := lanes.map fun x => (x.1, x.2.price, max 0 (most (gems.map fun g => (x.2.price.worth g, ()))))
+      fillExactly S.site S.rules S.stones (fun r n => lanes.any fun x => x.1 + x.2.1.worth r + x.2.2 * n < 0) m
+    else
+      let n := S.order.length
+      let want := m.want S.order
+      let lanes := lanes.map fun x => (x.1, x.2.price, atLeast n (tops classes worst x.2.price) worst want.avoid)
+      let l := classes.toList.zipIdx.flatMap fun x => if x.2 &&& want.avoid = 0 then x.1.map fun r => (x.2, r) else []
+      covers l free (fun r k needs => let w := ways (2 ^ n) k needs; lanes.any fun x => x.1 + x.2.1.worth r + Want.worth worst k w x.2.2 < 0) want.sockets want.needs m.row
+
+/-- `pieces`: the first one stands for an empty slot. -/
+def Setup.world (S : Setup K) (need : Row K) (pieces : Array (Make K)) : World K :=
+  let gems := topRows (S.stones.map (·.row))
+  let classes := S.classes
+  let n := S.order.length
+  let asked := pieces.map (·.want S.order)
+  let wants := once asked
+  let avoids := once (wants.map (·.avoid))
+  let plans := wants.map fun w => (avoids.idxOf w.avoid, w.sockets, ways (2 ^ n) w.sockets w.needs)
+  let given := once (pieces.map (·.avoid))
+  let free := given.map S.without
+  let abilities := pieces.map (·.ability)
+  let demands := once (abilities.filterMap id)
+  let numbers := abilities.map (·.map (demands.idxOf ·))
+  { need, gems
+    unit := commonStep (gems ++ classes.toList.flatMap id)
+    rows := pieces.map (·.row)
+    keys := pieces.map (·.key)
+    kinds := asked.map wants.idxOf
+    sockets := pieces.map (·.sockets)
+    jewels := jewelWorths n classes worst avoids plans
+    clash := fun worn => match worn.filterMap (abilities.getD · none) with
+      | [] => none
+      | l =>
+        let bad := demands.map fun a => clash S.magics S.styles (a :: l)
+        some fun i => match numbers.getD i none with
+          | none => false
+          | some k => bad.getD k false
+    fill := fun exact i lanes => if i = 0 then [.zero] else match pieces[i]? with
+      | none => []
+      | some m => S.fill classes gems (free.getD (given.idxOf m.avoid) []) m exact lanes }
+
+/-- With the right jewels, the piece `i` brings exactly `r`. -/
+def Setup.Holds (S : Setup K) (pieces : Array (Make K)) (i : Nat) (r : Row K) : Prop :=
+  ∃ m l, pieces[i]? = some m ∧ Fits S.stones m.avoid r m.row m.sockets l ∧ (∀ s ∈ m.needs, ∃ x ∈ l, x.stats[s] ≠ 0) ∧
+    if i = 0 then r = .zero else r = slotRow S.site S.rules (m.worn (l.map (·.jewel)))
+
+/-- Is there a player who can wear all of these? -/
+def Setup.Agree (S : Setup K) (pieces : Array (Make K)) (l : List Nat) : Prop :=
+  ∃ x y : List Nat, x.length + y.length ≤ 2 ∧ (∀ o ∈ S.magics, x = o) ∧ (∀ o ∈ S.styles, y = o) ∧ ∀ i ∈ l, ∀ m, pieces[i]? = some m → ∀ a ∈ m.ability, Able x y a
 
 theorem lift {S : Setup K} {l : List (Stone K)} (h : ∀ x ∈ l, x ∈ S.stones) : ∃ G : List (Row K), (∀ g ∈ G, g ∈ topRows (S.stones.map (·.row))) ∧
     G.length = l.length ∧ ∀ i : Fin K, (l.map (·.row[i])).sum ≤ (G.map (·[i])).sum := by
@@ -511,7 +457,7 @@ theorem lift_without {S : Setup K} {avoid : Option Stat} {l : List (Stone K)} (h
 
 /-- Rows from `without` as jewels: an empty socket needs none. -/
 theorem lower_without {S : Setup K} {avoid : Option Stat} {G : List (Row K)} (h : ∀ g ∈ G, g ∈ S.without avoid) :
-    ∃ l : List (Stone K), (∀ x ∈ l, x ∈ S.stones) ∧ l.length ≤ G.length ∧ ∀ i : Fin K, (G.map (·[i])).sum = (l.map (·.row[i])).sum := by
+    ∃ l : List (Stone K), (∀ x ∈ l, x ∈ S.stones ∧ x.lacks avoid = true) ∧ l.length ≤ G.length ∧ ∀ i : Fin K, (G.map (·[i])).sum = (l.map (·.row[i])).sum := by
   induction G with
   | nil => exact ⟨[], by simp, by simp, by simp⟩
   | cons g G ih =>
@@ -521,114 +467,396 @@ theorem lower_without {S : Setup K} {avoid : Option Stat} {G : List (Row K)} (h 
     · obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hg
       refine ⟨x :: l, fun y hy => ?_, by simpa using h2, fun i => by simp only [List.map_cons, List.sum_cons, h3]⟩
       rcases List.mem_cons.mp hy with rfl | hy
-      · exact (List.mem_filter.mp hx).1
+      · simpa using List.mem_filter.mp hx
       · exact h1 y hy
 
 /-- Do the jewels have the stats and the rows they are said to have? -/
-def Setup.Right (S : Setup K) : Prop := ∀ x ∈ S.stones, x.stats = .ofFn (jewelTenths S.site x.jewel) ∧ x.row = jewelRow S.rules x.stats
+def Setup.Right (S : Setup K) : Prop := ∀ x ∈ S.stones, x.stats = .ofFn (jewelTenths S.site x.jewel) ∧ x.row = jewelRow S.rules x.stats ∧
+  x.has = bits (fun s => x.stats[s] ≠ 0) S.order
 
-theorem fill_spec {S : Setup K} (right : S.Right) {need : Row K} {entries : Group → List (Entry K)} {exact : Bool} {p : Cand K} {prune : Row K → Nat → Bool} {r : Row K}
-    (h : S.Holds p r) : (∃ q ∈ (S.world need entries).fill exact p prune, ∀ i : Fin K, r[i] ≤ q[i]) ∨
-    ∃ (q : Row K) (n : Nat) (G : List (Row K)), prune q n = true ∧ (∀ g ∈ G, g ∈ (S.world need entries).gems) ∧ G.length ≤ n ∧
-      ∀ i : Fin K, r[i] ≤ q[i] + (G.map (·[i])).sum := by
-  unfold Setup.Holds at h
-  match hm : p.make with
-  | none =>
-    rw [hm] at h; dsimp only at h
-    exact .inl ⟨p.row, by simp [Setup.world, hm], fun i => by rw [h]; exact Int.le_refl _⟩
+/-! ## What the jewels of a piece are worth -/
+
+theorem class_there {S : Setup K} (right : S.Right) {x : Stone K} (hx : x ∈ S.stones) : x.has < 2 ^ S.order.length ∧
+    ∃ y ∈ S.classes.getD x.has [], ∀ i : Fin K, x.row[i] ≤ y[i] := by
+  have lt : x.has < 2 ^ S.order.length := by rw [(right x hx).2.2]; exact bits_lt ..
+  refine ⟨lt, ?_⟩
+  obtain ⟨y, h1, h2⟩ := top_spec (l := (S.stones.filter (·.has = x.has)).map (·.row)) (List.mem_map_of_mem (List.mem_filter.mpr ⟨hx, by simp⟩))
+  exact ⟨y, by simpa [Setup.classes, Array.getD_eq_getD_getElem?, lt] using h1, h2⟩
+
+theorem tops_spec {classes : Array (List (Row K))} {k : Nat} {y : Row K} (h : y ∈ classes.getD k []) (none_ : Int) (p : Row K) : p.worth y ≤ (tops classes none_ p).getD k 0 := by
+  rw [Array.getD_eq_getD_getElem?] at h
+  match hk : classes[k]? with
+  | none => rw [hk] at h; simp at h
+  | some l =>
+    rw [hk] at h
+    have e : (tops classes none_ p).getD k 0 = l.foldl (fun s r => max s (p.worth r)) none_ := by simp [tops, Array.getD_eq_getD_getElem?, hk]
+    rw [e]
+    have key (l : List (Row K)) (s : Int) : s ≤ l.foldl (fun s r => max s (p.worth r)) s ∧ ∀ y ∈ l, p.worth y ≤ l.foldl (fun s r => max s (p.worth r)) s := by
+      induction l generalizing s with
+      | nil => simp
+      | cons a l ih =>
+        obtain ⟨h1, h2⟩ := ih (max s (p.worth a))
+        simp only [List.foldl_cons, List.mem_cons]
+        refine ⟨by omega, ?_⟩
+        rintro x (rfl | hx)
+        · omega
+        · exact h2 x hx
+    exact (key l none_).2 y h
+
+theorem lacks_has {order : List Stat} {x : Stone K} (hx : x.has = bits (fun s => x.stats[s] ≠ 0) order) {avoid : Option Stat} (h : x.lacks avoid = true) :
+    x.has &&& bits (some · = avoid) order = 0 := by
+  refine Nat.eq_of_testBit_eq fun i => ?_
+  rw [Nat.testBit_and, hx, bits_testBit, bits_testBit, Nat.zero_testBit]
+  match order[i]? with
+  | none => rfl
+  | some s =>
+    match avoid with
+    | none => simp
+    | some t =>
+      have := of_decide_eq_true h
+      by_cases e : s = t
+      · subst e; simpa using this
+      · simp [e]
+
+theorem covered_has {order : List Stat} {l : List (Stone K)} (hl : ∀ x ∈ l, x.has = bits (fun s => x.stats[s] ≠ 0) order) {needs : List Stat}
+    (h : ∀ s ∈ needs, ∃ x ∈ l, x.stats[s] ≠ 0) : Covered (·.has) l (bits (· ∈ needs) order) := fun i hi => by
+  rw [bits_testBit] at hi
+  match hs : order[i]? with
+  | none => rw [hs] at hi; simp at hi
+  | some s =>
+    rw [hs] at hi
+    obtain ⟨x, hx, h0⟩ := h s (by simpa using hi)
+    exact ⟨x, hx, by dsimp only; rw [hl x hx, bits_testBit, hs]; simpa using h0⟩
+
+theorem lacks_bits {S : Setup K} (right : S.Right) {x : Stone K} (hx : x ∈ S.stones) {avoid : Option Stat} (h : x.lacks avoid = true) :
+    x.has &&& bits (some · = avoid) S.order = 0 := lacks_has (right x hx).2.2 h
+
+theorem covered {S : Setup K} (right : S.Right) {l : List (Stone K)} (hl : ∀ x ∈ l, x ∈ S.stones) {needs : List Stat} (h : ∀ s ∈ needs, ∃ x ∈ l, x.stats[s] ≠ 0) :
+    Covered (·.has) l (bits (· ∈ needs) S.order) := covered_has (fun x hx => (right x (hl x hx)).2.2) h
+
+theorem classes_size (S : Setup K) (none_ : Int) (p : Row K) : (tops S.classes none_ p).size = 2 ^ S.order.length := by simp [tops, Setup.classes]
+
+theorem stones_worth {S : Setup K} (right : S.Right) {p : Row K} (hp : ∀ i : Fin K, 0 ≤ p[i]) (none_ : Int) {avoid : Option Stat} {l : List (Stone K)}
+    (hl : ∀ x ∈ l, x ∈ S.stones ∧ x.lacks avoid = true) {n needs : Nat} (len : l.length ≤ n) (cover : Covered (·.has) l needs) (lt : needs < 2 ^ S.order.length) :
+    (l.map fun x => p.worth x.row).sum ≤
+      Want.worth none_ n (ways (2 ^ S.order.length) n needs) (atLeast S.order.length (tops S.classes none_ p) none_ (bits (some · = avoid) S.order)) :=
+  want_worth (classes_size ..) none_ (fun x hx => by
+    obtain ⟨h1, h2⟩ := hl x hx
+    obtain ⟨h3, y, h4, h5⟩ := class_there right h1
+    exact ⟨h3, lacks_bits right h1 h2, Int.le_trans (worth_mono hp h5) (tops_spec h4 none_ p)⟩) len cover lt
+
+/-! ## Every way to fill a piece is there -/
+
+theorem lowest_bit {n : Nat} (h : n ≠ 0) : ∃ i, (n &&& (n ^^^ (n - 1))).testBit i = true := by
+  refine Nat.exists_testBit_of_ne_zero fun e => ?_
+  have : n ≤ n - 1 := Nat.le_of_testBit fun i hi => by
+    have := congrArg (·.testBit i) e
+    simp only [Nat.testBit_and, Nat.testBit_xor, Nat.zero_testBit, hi, Bool.true_and] at this
+    cases h : (n - 1).testBit i <;> simp_all
+  omega
+
+/-- Something that `prune` says is hopeless, with the jewels that would still come. -/
+def Pruned (S : Setup K) (avoid : Option Stat) (prune : Row K → Nat → Nat → Bool) (r : Row K) : Prop :=
+  ∃ (q : Row K) (n needs : Nat) (l : List (Stone K)), prune q n needs = true ∧ (∀ x ∈ l, x ∈ S.stones ∧ x.lacks avoid = true) ∧ l.length ≤ n ∧
+    Covered (·.has) l needs ∧ needs < 2 ^ S.order.length ∧ ∀ i : Fin K, r[i] ≤ q[i] + (l.map (·.row[i])).sum
+
+theorem covers_spec {S : Setup K} {avoid : Option Stat} {prune : Row K → Nat → Nat → Bool} {best : List (Nat × Row K)}
+    (hb : ∀ x ∈ S.stones, x.lacks avoid = true → ∃ y ∈ best, y.1 = x.has ∧ ∀ i : Fin K, x.row[i] ≤ y.2[i]) {n needs : Nat} {row r : Row K} {l : List (Stone K)}
+    (fits : Fits S.stones avoid r row n l) (cover : Covered (·.has) l needs) (lt : needs < 2 ^ S.order.length) :
+    (∃ q ∈ covers best (S.without avoid) prune n needs row, ∀ i : Fin K, r[i] ≤ q[i]) ∨ Pruned S avoid prune r := by
+  obtain ⟨hl, len, hr⟩ := fits
+  -- no more needs
+  have free {n : Nat} {row : Row K} {l : List (Stone K)} (hl : ∀ x ∈ l, x ∈ S.stones ∧ x.lacks avoid = true) (len : l.length ≤ n)
+      (hr : ∀ i : Fin K, r[i] ≤ row[i] + (l.map (·.row[i])).sum) :
+      (∃ q ∈ combos (fun r n => prune r n 0) n (S.without avoid) row, ∀ i : Fin K, r[i] ≤ q[i]) ∨ Pruned S avoid prune r := by
+    obtain ⟨G, g1, g2, g3⟩ := lift_without hl len
+    obtain ⟨q, ys, y1, y2, y3⟩ := combos_spec (prune := fun r n => prune r n 0) (row := row) g1 g2
+    rcases y3 with ⟨rfl, y3⟩ | y3
+    · refine .inl ⟨q, y3, fun i => ?_⟩
+      have := y2 i; have := g3 i; have := hr i
+      simp only [List.map_nil, List.sum_nil] at *; omega
+    · obtain ⟨z, z1, z2, z3⟩ := lower_without y1
+      refine .inr ⟨q, _, 0, z, y3, z1, z2, fun i hi => by simp at hi, Nat.two_pow_pos _, fun i => ?_⟩
+      have := y2 i; have := g3 i; have := hr i; have := z3 i; omega
+  induction n generalizing needs row l with
+  | zero =>
+    match needs with
+    | 0 => simpa only [covers] using free hl len hr
+    | m + 1 =>
+      obtain ⟨i, hi⟩ := Nat.exists_testBit_of_ne_zero (Nat.succ_ne_zero m)
+      obtain ⟨x, hx, -⟩ := cover i hi
+      have := List.length_pos_of_mem hx; omega
+  | succ n ih =>
+    match hn : needs with
+    | 0 => simpa only [covers] using free hl len hr
+    | m + 1 =>
+      obtain ⟨i, hi⟩ := lowest_bit (Nat.succ_ne_zero m)
+      have h1 : (m + 1).testBit i = true := by rw [Nat.testBit_and, Bool.and_eq_true] at hi; exact hi.1
+      obtain ⟨x, hx, h2⟩ := cover i h1
+      obtain ⟨k, hk⟩ := List.getElem?_of_mem hx
+      have hlt := (List.getElem?_eq_some_iff.mp hk).1
+      obtain ⟨y, y1, y2, y3⟩ := hb x (hl x hx).1 (hl x hx).2
+      have hl' : ∀ z ∈ l.eraseIdx k, z ∈ S.stones ∧ z.lacks avoid = true := fun z hz => hl z (List.mem_of_mem_eraseIdx hz)
+      have len' : (l.eraseIdx k).length ≤ n := by rw [List.length_eraseIdx, ite_eq_left hlt]; omega
+      have hr' (i : Fin K) : r[i] ≤ (row.add y.2)[i] + ((l.eraseIdx k).map (·.row[i])).sum := by
+        have := hr i
+        rw [sum_eraseIdx (f := (·.row[i])) hk] at this
+        have := y3 i
+        rw [Row.add_get]; omega
+      have cover' := covered_less hk cover
+      have lt' : m + 1 - ((m + 1) &&& x.has) < 2 ^ S.order.length := by omega
+      by_cases hp : prune (row.add y.2) n (m + 1 - ((m + 1) &&& x.has)) = true
+      · exact .inr ⟨_, _, _, _, hp, hl', len', cover', lt', hr'⟩
+      · refine (ih cover' lt' hl' len' hr' free).imp (fun ⟨q, q1, q2⟩ => ⟨q, ?_, q2⟩) id
+        unfold covers
+        refine List.mem_flatMap.mpr ⟨y, y1, ?_⟩
+        dsimp only
+        rw [y2, ite_eq_right fun e => ?_, ite_eq_right hp]
+        · exact q1
+        · have := congrArg (·.testBit i) e
+          simp only [Nat.testBit_and x.has, h2, Bool.true_and, Nat.zero_testBit] at this
+          rw [hi] at this; cases this
+
+theorem exact_spec {S : Setup K} (right : S.Right) {m : Make K} {prune : Row K → Nat → Bool} {l : List (Stone K)} {r : Row K}
+    (h1 : r = slotRow S.site S.rules (m.worn (l.map (·.jewel)))) (h2 : Fits S.stones m.avoid r m.row m.sockets l) :
+    (∃ q ∈ fillExactly S.site S.rules S.stones prune m, r = q) ∨ ∃ (q : Row K) (n : Nat) (G : List (Row K)), prune q n = true ∧ (∀ g ∈ G, g ∈ topRows (S.stones.map (·.row))) ∧
+      G.length ≤ n ∧ ∀ i : Fin K, r[i] ≤ q[i] + (G.map (·[i])).sum := by
+  -- a jewel that is hopeless as the first one
+  by_cases bad : ∃ x ∈ l, prune (m.row.add x.row) (m.sockets - 1) = true
+  · obtain ⟨x, hx, hb⟩ := bad
+    obtain ⟨j, hj⟩ := List.getElem?_of_mem hx
+    have hlt := (List.getElem?_eq_some_iff.mp hj).1
+    obtain ⟨G, g1, g2, g3⟩ := lift (l := l.eraseIdx j) fun y hy => (h2.1 y (List.mem_of_mem_eraseIdx hy)).1
+    refine .inr ⟨_, _, G, hb, g1, ?_, fun i => ?_⟩
+    · rw [g2, List.length_eraseIdx, ite_eq_left hlt]; have := h2.2.1; omega
+    · have := h2.2.2 i
+      rw [sum_eraseIdx (f := (·.row[i])) hj] at this
+      have := g3 i
+      rw [Row.add_get]; omega
+  · have there : ∀ x ∈ l, ∃ y ∈ distinctStats (S.stones.filter fun x => x.lacks m.avoid && !prune (m.row.add x.row) (m.sockets - 1)),
+        y.stats = x.stats ∧ y.row = x.row := fun x hx => by
+      obtain ⟨h4, h5⟩ := h2.1 x hx
+      obtain ⟨y, y1, y2⟩ := distinct_spec (l := S.stones.filter fun x => x.lacks m.avoid && !prune (m.row.add x.row) (m.sockets - 1)) (x := x)
+        (List.mem_filter.mpr ⟨h4, by simpa [h5] using fun e => bad ⟨x, hx, e⟩⟩)
+      have := (right y (List.mem_filter.mp (distinct_sub y1)).1).2.1
+      exact ⟨y, y1, y2, by rw [this, (right x h4).2.1, y2]⟩
+    rcases orders_spec (prune := prune) (make := fun js => S.rules.map fun r => r.value (fun s => (slotWith S.site (m.worn []) (S.site.items[m.item]?.map (frame S.site (m.worn []) m.sockets)) js)[s]) + r.count m.item) there h2.2.1 (js := []) (row := m.row) with
+      ⟨zs, z1, z2, z3⟩ | ⟨q, n, ys, y1, y2, y3, y4⟩
+    · refine .inl ⟨_, z3, ?_⟩
+      have same : l.map (·.stats) = (l.map (·.jewel)).map fun j => .ofFn (jewelTenths S.site j) := by
+        rw [List.map_map]
+        exact List.map_congr_left fun x hx => (right x (h2.1 x hx).1).1
+      rw [h1, List.nil_append, z2, same, rowWith_eq]
+    · obtain ⟨G, g1, g2, g3⟩ := lift (l := ys) fun y hy => (h2.1 y (y2 y hy)).1
+      refine .inr ⟨q, n, G, y1, g1, by omega, fun i => ?_⟩
+      have := y4 i
+      have := h2.2.2 i
+      have := g3 i
+      omega
+
+theorem setup_fill {S : Setup K} (right : S.Right) {m : Make K} {exact : Bool} {lanes : List (Int × Lane K)} (hx : ∀ x ∈ lanes, ∀ i : Fin K, 0 ≤ x.2.price[i])
+    {l : List (Stone K)} {r : Row K} (h1 : r = slotRow S.site S.rules (m.worn (l.map (·.jewel)))) (h2 : Fits S.stones m.avoid r m.row m.sockets l)
+    (h3 : ∀ s ∈ m.needs, ∃ x ∈ l, x.stats[s] ≠ 0) :
+    (∃ q ∈ S.fill S.classes (topRows (S.stones.map (·.row))) (S.without m.avoid) m exact lanes, ∀ i : Fin K, r[i] ≤ q[i]) ∨ ∃ x ∈ lanes, x.1 + x.2.price.worth r < 0 := by
+  have top {l : List (Row K)} (h : ∃ q ∈ l, ∀ i : Fin K, r[i] ≤ q[i]) : ∃ q ∈ topRows l, ∀ i : Fin K, r[i] ≤ q[i] := by
+    obtain ⟨q, h1, h2⟩ := h
+    obtain ⟨t, t1, t2⟩ := top_spec h1
+    exact ⟨t, t1, fun i => Int.le_trans (h2 i) (t2 i)⟩
+  unfold Setup.fill
+  cases exact with
+  | true =>
+    simp only [ite_true]
+    refine (exact_spec right h1 h2).imp (fun ⟨q, q1, q2⟩ => top ⟨q, q1, fun i => by rw [q2]; exact Int.le_refl _⟩) fun ⟨q, n, G, p1, p2, p3, p4⟩ => ?_
+    obtain ⟨y, hy, hlt⟩ := List.any_eq_true.mp p1
+    obtain ⟨x, hx', rfl⟩ := List.mem_map.mp hy
+    refine ⟨x, hx', ?_⟩
+    have hlt := of_decide_eq_true hlt
+    dsimp only at hlt
+    generalize hs : max 0 (most ((topRows (S.stones.map (·.row))).map fun g => (x.2.price.worth g, ()))) = socket at hlt
+    have h4 := worth_mono (hx x hx') (x := r) (y := q.add (Row.sum G)) fun i => by rw [Row.add_get, sum_get]; exact p4 i
+    rw [worth_add, worth_sum] at h4
+    have h5 := sum_le (l := G) (f := x.2.price.worth) (g := fun _ => socket) fun g hg => by
+      have := le_most (List.mem_map_of_mem (f := fun g => (x.2.price.worth g, ())) (p2 g hg))
+      dsimp only at this; omega
+    rw [sum_const] at h5
+    have : socket * G.length ≤ socket * n := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+    omega
+  | false =>
+    simp only [Bool.false_eq_true, ite_false]
+    refine (covers_spec (avoid := m.avoid) ?_ h2 (covered right (fun x hx => (h2.1 x hx).1) h3) (bits_lt ..)).imp top fun ⟨q, n, needs, ks, p1, p2, p3, p4, p5, p6⟩ => ?_
+    · intro x hx ha
+      obtain ⟨lt, y, y1, y2⟩ := class_there right hx
+      refine ⟨(x.has, y), List.mem_flatMap.mpr ⟨(S.classes.getD x.has [], x.has), ?_, ?_⟩, rfl, y2⟩
+      · rw [List.mk_mem_zipIdx_iff_getElem?]
+        have : x.has < S.classes.size := by simpa [Setup.classes] using lt
+        simp [Array.getD_eq_getD_getElem?, this]
+      · dsimp only
+        split
+        · exact List.mem_map_of_mem y1
+        · next h => exact absurd (lacks_bits right hx ha) h
+    · obtain ⟨y, hy, hlt⟩ := List.any_eq_true.mp p1
+      obtain ⟨x, hx', rfl⟩ := List.mem_map.mp hy
+      refine ⟨x, hx', ?_⟩
+      have hlt := of_decide_eq_true hlt
+      dsimp only [Make.want] at hlt
+      have h4 := worth_mono (hx x hx') (x := r) (y := q.add (Row.sum (ks.map (·.row)))) fun i => by
+        rw [Row.add_get, sum_get, List.map_map]; exact p6 i
+      rw [worth_add, worth_sum, List.map_map] at h4
+      have h5 := stones_worth right (hx x hx') worst p2 p3 p4 p5
+      simp only [Function.comp_def] at h4
+      omega
+
+/-! ## The world is sound -/
+
+theorem once_spec [BEq α] [LawfulBEq α] {l : Array α} {x : α} (h : x ∈ l) : (once l)[(once l).idxOf x]? = some x := by
+  have key (l : List α) (o : Array α) : (∀ y ∈ o, y ∈ l.foldl (fun o x => if o.contains x then o else o.push x) o) ∧ ∀ y ∈ l, y ∈ l.foldl (fun o x => if o.contains x then o else o.push x) o := by
+    induction l generalizing o with
+    | nil => simp
+    | cons a l ih =>
+      simp only [List.foldl_cons]
+      obtain ⟨h1, h2⟩ := ih (if o.contains a then o else o.push a)
+      refine ⟨fun y hy => h1 y ?_, fun y hy => ?_⟩
+      · split
+        · exact hy
+        · exact Array.mem_push_of_mem _ hy
+      · rcases List.mem_cons.mp hy with rfl | hy
+        · refine h1 y ?_
+          split
+          · next h => simpa using h
+          · exact Array.mem_push_self
+        · exact h2 y hy
+  have : x ∈ once l := by
+    unfold once
+    rw [← Array.foldl_toList]
+    exact (key l.toList #[]).2 x (by simpa using h)
+  obtain ⟨o, ho⟩ : ∃ o : List α, once l = o.toArray := ⟨(once l).toList, by simp⟩
+  rw [ho] at this ⊢
+  have lt := List.idxOf_lt_length_of_mem (List.mem_toArray.mp this)
+  rw [List.getElem?_toArray, List.idxOf_toArray, List.getElem?_eq_getElem lt, List.getElem_idxOf]
+
+theorem step_divides {l : List (Row K)} {y : Row K} (h : y ∈ l) (k : Fin K) : (commonStep l)[k] ∣ y[k] := by
+  have key (l : List (Row K)) (g : Nat) : l.foldl (fun g r => Nat.gcd g r[k].natAbs) g ∣ g ∧ ∀ y ∈ l, l.foldl (fun g r => Nat.gcd g r[k].natAbs) g ∣ y[k].natAbs := by
+    induction l generalizing g with
+    | nil => simp
+    | cons a l ih =>
+      obtain ⟨h1, h2⟩ := ih (Nat.gcd g a[k].natAbs)
+      simp only [List.foldl_cons, List.mem_cons]
+      refine ⟨Nat.dvd_trans h1 (Nat.gcd_dvd_left ..), ?_⟩
+      rintro x (rfl | hx)
+      · exact Nat.dvd_trans h1 (Nat.gcd_dvd_right ..)
+      · exact h2 x hx
+  have := (key l 0).2 y h
+  have e : (commonStep l)[k] = ((l.foldl (fun g r => Nat.gcd g r[k].natAbs) 0 : Nat) : Int) := by simp [commonStep]
+  rw [e]
+  exact Int.ofNat_dvd_left.mpr this
+
+theorem lift_class {S : Setup K} (right : S.Right) {l : List (Stone K)} (h : ∀ x ∈ l, x ∈ S.stones) :
+    ∃ L : List (Stone K × Row K), L.map (·.1) = l ∧ ∀ y ∈ L, y.2 ∈ S.classes.getD y.1.has [] ∧ ∀ i : Fin K, y.1.row[i] ≤ y.2[i] := by
+  induction l with
+  | nil => exact ⟨[], rfl, by simp⟩
+  | cons x l ih =>
+    obtain ⟨L, h1, h2⟩ := ih fun y hy => h y (by simp [hy])
+    obtain ⟨-, y, h3⟩ := class_there right (h x (by simp))
+    exact ⟨(x, y) :: L, by simp [h1], fun z hz => (List.mem_cons.mp hz).elim (fun e => by rw [e]; exact h3) (h2 z)⟩
+
+theorem world_row (S : Setup K) (need : Row K) {pieces : Array (Make K)} {i : Nat} {m : Make K} (h : pieces[i]? = some m) : (S.world need pieces).row i = m.row := by
+  simp [World.row, Setup.world, Array.getD_eq_getD_getElem?, h]
+
+theorem world_sockets (S : Setup K) (need : Row K) {pieces : Array (Make K)} {i : Nat} {m : Make K} (h : pieces[i]? = some m) : (S.world need pieces).sockets.getD i 0 = m.sockets := by
+  simp [Setup.world, Array.getD_eq_getD_getElem?, h]
+
+theorem world_filling (S : Setup K) (need : Row K) {pieces : Array (Make K)} {i : Nat} {m : Make K} (h : pieces[i]? = some m) (p : Row K) :
+    ((S.world need pieces).lane p).filling (S.world need pieces) i = Want.worth worst m.sockets (ways (2 ^ S.order.length) m.sockets (bits (· ∈ m.needs) S.order))
+      (atLeast S.order.length (tops S.classes worst p) worst (bits (some · = m.avoid) S.order)) := by
+  have h1 := once_spec (l := pieces.map (·.want S.order)) (x := m.want S.order) (Array.mem_map_of_mem (Array.mem_of_getElem? h))
+  have h2 := once_spec (l := (once (pieces.map (·.want S.order))).map (·.avoid)) (x := (m.want S.order).avoid) (Array.mem_map_of_mem (Array.mem_of_getElem? h1))
+  simp only [Lane.filling, World.lane, Setup.world, jewelWorths, Array.getD_eq_getD_getElem?, Array.getElem?_map, h, h1, h2, Option.map_some, Option.getD_some]
+  rfl
+
+theorem world_clash {S : Setup K} {need : Row K} {pieces : Array (Make K)} {l : List Nat} {f : Nat → Bool} {i : Nat} (hf : (S.world need pieces).clash l = some f) (hi : f i = true) :
+    ¬ S.Agree pieces (i :: l) := by
+  rintro ⟨x, y, len, hx, hy, all⟩
+  simp only [Setup.world] at hf
+  split at hf
+  · cases hf
+  cases hf
+  dsimp only at hi
+  split at hi
+  · cases hi
+  next k hk =>
+  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_map] at hk hi
+  match hm : pieces[i]? with
+  | none => rw [hm] at hk; simp at hk
   | some m =>
-    rw [hm] at h; dsimp only at h
-    obtain ⟨l, h1, h2, k, h3⟩ := h
-    have gemsEq : (S.world need entries).gems = topRows (S.stones.map (·.row)) := rfl
-    rw [gemsEq]
-    cases exact with
-    | false =>
-      have list : (S.world need entries).fill false p prune = topRows (combos prune p.sockets (S.without m.avoid) p.row) := by
-        simp only [Setup.world, hm, Bool.false_eq_true, ite_false]
-        congr 2
-        match m.avoid with
-        | none => rfl
-        | some s => simp [Thunk.get]
-      rw [list]
-      obtain ⟨xs, x1, x2, x3⟩ := lift_without h3.1 h3.2.1
-      obtain ⟨q, ys, y1, y2, y3⟩ := combos_spec (prune := prune) (row := p.row) x1 x2
-      rcases y3 with ⟨rfl, y3⟩ | y3
-      · obtain ⟨t, t1, t2⟩ := top_spec y3
-        refine .inl ⟨t, t1, fun i => Int.le_trans ?_ (t2 i)⟩
-        have := y2 i
-        have := x3 i
-        have := h3.2.2 i
-        simp only [List.map_nil, List.sum_nil] at *; omega
-      · obtain ⟨z, z1, z2, z3⟩ := lower_without y1
-        obtain ⟨G, g1, g2, g3⟩ := lift z1
-        refine .inr ⟨q, _, G, y3, g1, by omega, fun i => ?_⟩
-        have := y2 i
-        have := x3 i
-        have := h3.2.2 i
-        have := z3 i
-        have := g3 i
-        omega
-    | true =>
-      have list : (S.world need entries).fill true p prune = topRows (fillExactly S.site S.rules S.stones prune m) := by
-        simp only [Setup.world, hm, ite_true]
-      rw [list]
-      -- a jewel that is hopeless as the first one
-      by_cases bad : ∃ x ∈ l, prune (m.row.add x.row) (m.sockets - 1) = true
-      · obtain ⟨x, hx, hb⟩ := bad
-        obtain ⟨j, hj⟩ := List.getElem?_of_mem hx
-        have hlt := (List.getElem?_eq_some_iff.mp hj).1
-        obtain ⟨G, g1, g2, g3⟩ := lift (l := l.eraseIdx j) fun y hy => (h2.1 y (List.mem_of_mem_eraseIdx hy)).1
-        refine .inr ⟨_, _, G, hb, g1, ?_, fun i => ?_⟩
-        · rw [g2, List.length_eraseIdx, ite_eq_left hlt]; have := h2.2.1; omega
-        · have := h2.2.2 i
-          rw [sum_eraseIdx (f := (·.row[i])) hj] at this
-          have := g3 i
-          rw [Row.add_get]; omega
-      · have there : ∀ x ∈ l, ∃ y ∈ distinctStats (S.stones.filter fun x => x.lacks m.avoid && !prune (m.row.add x.row) (m.sockets - 1)),
-            y.stats = x.stats ∧ y.row = x.row := fun x hx => by
-          obtain ⟨h4, h5⟩ := h2.1 x hx
-          obtain ⟨y, y1, y2⟩ := distinct_spec (l := S.stones.filter fun x => x.lacks m.avoid && !prune (m.row.add x.row) (m.sockets - 1)) (x := x)
-            (List.mem_filter.mpr ⟨h4, by simpa [h5] using fun e => bad ⟨x, hx, e⟩⟩)
-          have := (right y (List.mem_filter.mp (distinct_sub y1)).1).2
-          exact ⟨y, y1, y2, by rw [this, (right x h4).2, y2]⟩
-        rcases orders_spec (prune := prune) (make := fun js => S.rules.map fun r => r.value (fun s => (slotWith S.site (m.worn []) (S.site.items[m.item]?.map (frame S.site (m.worn []) m.sockets)) js)[s]) + r.count m.item) there h2.2.1 (js := []) (row := m.row) with
-          ⟨zs, z1, z2, z3⟩ | ⟨q, n, ys, y1, y2, y3, y4⟩
-        · obtain ⟨t, t1, t2⟩ := top_spec z3
-          refine .inl ⟨t, t1, fun i => Int.le_trans ?_ (t2 i)⟩
-          have same : l.map (·.stats) = (l.map (·.jewel)).map fun j => .ofFn (jewelTenths S.site j) := by
-            rw [List.map_map]
-            exact List.map_congr_left fun x hx => (right x (h2.1 x hx).1).1
-          rw [h1, List.nil_append, z2, same, rowWith_eq]
-          exact Int.le_refl _
-        · obtain ⟨G, g1, g2, g3⟩ := lift (l := ys) fun y hy => (h2.1 y (y2 y hy)).1
-          refine .inr ⟨q, n, G, y1, g1, by omega, fun i => ?_⟩
-          have := y4 i
-          have := h2.2.2 i
-          have := g3 i
-          omega
+    rw [hm] at hk
+    simp only [Option.map_some, Option.getD_some] at hk
+    obtain ⟨a, ha, rfl⟩ := Option.map_eq_some_iff.mp hk
+    have there := once_spec (l := (pieces.map (·.ability)).filterMap id) (x := a) (Array.mem_filterMap.mpr ⟨some a, by rw [← ha]; exact Array.mem_map_of_mem (Array.mem_of_getElem? hm), rfl⟩)
+    rw [there] at hi
+    refine clash_spec hi len hx hy fun b hb => ?_
+    rcases List.mem_cons.mp hb with rfl | hb
+    · exact all i (by simp) m hm b ha
+    · obtain ⟨j, hj, e⟩ := List.mem_filterMap.mp hb
+      match hn : pieces[j]? with
+      | none => simp [hn] at e
+      | some n => exact all j (by simp [hj]) n hn b (by simpa [hn] using e)
 
-/-- Everything `Cases.lean` asks for. -/
-def Setup.sound (S : Setup K) (right : S.Right) (need : Row K) (entries : Group → List (Entry K)) : Sound (S.world need entries) where
-  holds := S.Holds
-  agree := Agree S.magics S.styles
-  covered {p r} h := by
-    unfold Setup.Holds at h
-    match hm : p.make with
-    | none =>
-      rw [hm] at h; dsimp only at h
-      exact ⟨[], by simp, by simp, fun i => by rw [h]; simp⟩
-    | some m =>
-      rw [hm] at h; dsimp only at h
-      obtain ⟨-, -, -, k, h3⟩ := h
-      obtain ⟨G, g1, g2, g3⟩ := lift fun x hx => (h3.1 x hx).1
-      exact ⟨G, g1, by rw [g2]; exact h3.2.1, fun i => Int.le_trans (h3.2.2 i) (by have := g3 i; omega)⟩
-  fewer sub := fun ⟨x, y, h1, h2, h3, h4⟩ => ⟨x, y, h1, h2, h3, fun p hp => h4 p (sub p hp)⟩
-  clash := clash_spec
-  fill h := fill_spec right h
-  whole _ := rfl
-  whole_agree := fun ⟨x, y, h1, h2, h3, h4⟩ => ⟨x, y, h1, h2, h3, fun p hp => by
-    rcases List.mem_cons.mp hp with rfl | hp
-    · intro n hn; exact absurd hn (by simp [full, bare])
-    · exact h4 p hp⟩
+/-- Everything `Closed.lean` asks for. -/
+def Setup.sound (S : Setup K) (right : S.Right) (need : Row K) (pieces : Array (Make K)) : Sound (S.world need pieces) where
+  holds := S.Holds pieces
+  fit := S.Agree pieces
+  covered {i r} h := by
+    obtain ⟨m, l, h1, h2, h3, -⟩ := h
+    have there := fun x hx => (h2.1 x hx).1
+    obtain ⟨L, l1, l2⟩ := lift_class right there
+    refine ⟨Row.sum (L.map (·.2)), fun k => ?_, fun k => ?_, fun p hp => ?_⟩
+    · rw [world_row S need h1, sum_get, List.map_map]
+      have := h2.2.2 k
+      rw [← l1, List.map_map] at this
+      have := sum_le (l := L) (f := fun y => y.1.row[k]) (g := fun y => y.2[k]) fun y hy => (l2 y hy).2 k
+      simp only [Function.comp_def] at *; omega
+    · rw [sum_get, List.map_map]
+      clear l1
+      induction L with
+      | nil => simp
+      | cons y L ih =>
+        simp only [List.map_cons, List.sum_cons]
+        refine Int.dvd_add ?_ (ih fun z hz => l2 z (by simp [hz]))
+        refine step_divides (l := topRows (S.stones.map (·.row)) ++ S.classes.toList.flatMap id) (List.mem_append_right _ (List.mem_flatMap.mpr ⟨S.classes.getD y.1.has [], ?_, (l2 y (by simp)).1⟩)) k
+        have := (l2 y (by simp)).1
+        rw [Array.getD_eq_getD_getElem?] at this ⊢
+        match hc : S.classes[y.1.has]? with
+        | none => rw [hc] at this; simp at this
+        | some c => simpa using Array.mem_of_getElem? hc
+    · rw [world_filling S need h1, worth_sum, List.map_map]
+      refine want_worth (has := fun y : Stone K × Row K => y.1.has) (g := fun y => p.worth y.2) (classes_size ..) worst (fun y hy => ?_) ?_ (fun i hi => ?_) (bits_lt ..)
+      · have hx : y.1 ∈ l := by rw [← l1]; exact List.mem_map_of_mem hy
+        exact ⟨(class_there right (there _ hx)).1, lacks_bits right (there _ hx) (h2.1 _ hx).2, tops_spec (l2 y hy).1 worst p⟩
+      · have := h2.2.1; rw [← l1, List.length_map] at this; exact this
+      · obtain ⟨x, hx, e⟩ := covered right there h3 i hi
+        rw [← l1] at hx
+        obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hx
+        exact ⟨y, hy, e⟩
+  jewels {i r} h := by
+    obtain ⟨m, l, h1, h2, -, -⟩ := h
+    obtain ⟨G, g1, g2, g3⟩ := lift fun x hx => (h2.1 x hx).1
+    refine ⟨G, g1, by rw [g2, world_sockets S need h1]; exact h2.2.1, fun k => ?_⟩
+    rw [world_row S need h1]
+    have := g3 k; have := h2.2.2 k; omega
+  whole _ hg k := step_divides (List.mem_append_left _ hg) k
+  fewer h sub := by
+    obtain ⟨x, y, h1, h2, h3, h4⟩ := h
+    exact ⟨x, y, h1, h2, h3, fun i hi => h4 i (sub i hi)⟩
+  clash := world_clash
+  fill {exact i r lanes} hx h := by
+    obtain ⟨m, l, h1, h2, h3, h4⟩ := h
+    simp only [Setup.world]
+    split at h4
+    · next h0 => exact .inl ⟨.zero, by rw [ite_eq_left h0]; exact List.mem_singleton.mpr rfl, fun k => by rw [h4]; exact Int.le_refl _⟩
+    · next h0 =>
+      rw [ite_eq_right h0, h1]
+      have there := once_spec (l := pieces.map (·.avoid)) (x := m.avoid) (Array.mem_map_of_mem (Array.mem_of_getElem? h1))
+      simp only [Array.getD_eq_getD_getElem?, Array.getElem?_map, there, Option.map_some, Option.getD_some]
+      exact setup_fill right (fun x hx' => (hx x hx').1) h4 h2 h3
 
 end BuildProof

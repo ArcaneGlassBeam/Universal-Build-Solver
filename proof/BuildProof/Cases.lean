@@ -229,358 +229,6 @@ theorem top_spec {l : List (Row K)} {x : Row K} (h : x ∈ l) : ∃ y ∈ topRow
     (fun x y z h1 h2 => atMost_iff.mpr fun i => Int.le_trans (atMost_iff.mp h2 i) (atMost_iff.mp h1 i)) l h
   exact ⟨y, h1, atMost_iff.mp h2⟩
 
-/-! ## Cases -/
-
-/-- The groups of pieces that compete for the same slots. -/
-inductive Group | chest | legs | shield | amulet | helmet | other deriving DecidableEq, Repr
-
-/-- What class gear asks of the player: this magic or fighting style, or none at all. -/
-structure Ability where
-  magic : Option Nat
-  style : Option Nat
-  noMagic : Bool
-  noStyle : Bool
-  deriving DecidableEq
-
-/-- How a piece is put together, before it gets any jewels. -/
-structure Make (K : Nat) where
-  item : Nat
-  level : Nat
-  enchant : Option Nat
-  modifier : Option Nat
-  faction : Option Nat
-  family : Nat
-  ability : Option Ability
-  sockets : Nat
-  row : Row K
-  /-- Each of these stats has to come from a jewel, or Atlantean would give something else. -/
-  needs : List Stat
-  /-- And this one must not. -/
-  avoid : Option Stat
-
-/-- Something that can go in a slot. `sockets` are the ones still open, and `row` is what it brings without them.
-`family`: things of the same family can't be worn together. `make`: nothing for an empty slot, and for a piece with all
-its jewels. -/
-structure Cand (K : Nat) where
-  family : Option Nat
-  ability : Option Ability
-  sockets : Nat
-  row : Row K
-  make : Option (Make K)
-
-/-- Something with so many open sockets that nothing else is known about. -/
-def bare (sockets : Nat) (r : Row K) : Cand K := ⟨none, none, sockets, r, none⟩
-/-- A piece with all its jewels. -/
-def full (r : Row K) : Cand K := bare 0 r
-
-/-- What a candidate is worth, if each of its sockets holds a jewel worth `socket`. -/
-def Cand.worth (price : Row K) (socket : Int) (p : Cand K) : Int := price.worth p.row + socket * p.sockets
-
-/-- A candidate, and for each of the latest prices how far it falls short of the best of its slot. -/
-structure Entry (K : Nat) where
-  cand : Cand K
-  loss : List Int
-
-/-- `rank` 0: goes with everything. Slots with other ranks hold things whose families go up with the rank, with the
-empty ones at the end. That way no family comes twice, and only one order of the same things is looked at.
-`low`: no candidate falls short by less than this. -/
-structure Slot (K : Nat) where
-  rank : Nat
-  group : Group
-  low : List Int
-  entries : List (Entry K)
-
-/-- A case: what is worn, and what is still open. `base` is what the worn pieces bring without their jewels, and `free`
-counts their sockets. `room`: for each of the latest prices, what the open slots together can fall short by. -/
-structure Case (K : Nat) where
-  base : Row K
-  free : Nat
-  worn : List (Cand K)
-  slots : List (Slot K)
-  room : List Int
-
-/-- What the checker knows about the problem. `gems`: jewels as good as any other. `entries`: what can go in the slots of
-a group. `clash`: can this not be worn with these? `fill`: a candidate with all its jewels, in every way that the last
-argument does not rule out. That one says when a row, with so many open sockets, is hopeless. -/
-structure World (K : Nat) where
-  need : Row K
-  gems : List (Row K)
-  entries : Group → List (Entry K)
-  clash : List (Cand K) → Cand K → Bool
-  fill : Bool → Cand K → (Row K → Nat → Bool) → List (Row K)
-
-/-- Do the families go up? -/
-def before (p q : Cand K) : Bool := match p.family, q.family with
-  | _, none => true
-  | some a, some b => a < b
-  | none, some _ => false
-
-/-- Can `p` in a slot of rank `r` go with `q` in one of rank `t`? -/
-def fits (r : Nat) (p : Cand K) (t : Nat) (q : Cand K) : Bool :=
-  if r = 0 ∨ t = 0 then true else if r < t then before p q else if t < r then before q p else true
-
-/-! ## Taking out what falls short -/
-
-/-- Is every number at most the one it stands next to? -/
-def within : List Int → List Int → Bool
-  | l :: ls, r :: rs => l ≤ r && within ls rs
-  | _, _ => true
-
-def minus (x y : List Int) : List Int := x.zipWith (· - ·) y
-
-/-- Leaves the candidates that `keep` wants and that don't fall short by more than the room, less what the other slots
-fall short by at least. -/
-def trim (keep : Slot K → Entry K → Bool) : List Int → List (Slot K) → List (Slot K)
-  | _, [] => []
-  | room, s :: l =>
-    let here := l.foldl (fun r t => minus r t.low) room
-    { s with entries := s.entries.filter fun e => within e.loss here && keep s e } :: trim keep (minus room s.low) l
-
-/-- How many prices a case remembers. -/
-def memory : Nat := 16
-
-def Slot.relow (s : Slot K) : Slot K := match s.entries with
-  | [] => s
-  | e :: l => { s with low := l.foldl (fun m x => m.zipWith min x.loss) (e.loss.take memory) }
-
-def Case.tighten (c : Case K) : Case K := { c with slots := trim (fun _ _ => true) c.room c.slots }
-
-/-- `none`: some slot has nothing left, so the case is closed. -/
-def Case.settle (c : Case K) : Option (Case K) :=
-  if c.slots.any (·.entries.isEmpty) then none
-  else if c.slots.length ≤ 1 then some c
-  else
-    let c := { c with slots := c.slots.map Slot.relow }.tighten
-    if c.slots.any (·.entries.isEmpty) then none else some c
-
-/-- What the best jewel is worth. -/
-def World.socket (W : World K) (p : Row K) : Int := max 0 (most (W.gems.map fun g => (p.worth g, ())))
-
-/-- A new set of prices. Every build is worth at most the sum of the best candidates, with the best jewel in every socket.
-What that is above the need is the room. -/
-def Case.price (W : World K) (p : Row K) (c : Case K) : Case K :=
-  let socket := W.socket p
-  let slots := c.slots.map fun s =>
-    let l := s.entries.map fun e => (e.cand.worth p socket, e)
-    let top := most l
-    (top, { s with low := 0 :: s.low, entries := l.map fun x => ⟨x.2.cand, (top - x.1) :: x.2.loss⟩ })
-  { c with
-    slots := slots.map (·.2)
-    room := ((p.worth c.base + socket * c.free + (slots.map (·.1)).sum - p.worth W.need) :: c.room).take memory }
-
-/-- The case in which slot `k`, which is `s`, holds `e`. -/
-def Case.put (W : World K) (c : Case K) (k : Nat) (s : Slot K) (e : Entry K) : Case K :=
-  let worn := e.cand :: c.worn
-  let room := minus c.room e.loss
-  { base := c.base.add e.cand.row
-    free := c.free + e.cand.sockets
-    worn, room
-    slots := trim (fun t x => fits s.rank e.cand t.rank x.cand && !W.clash worn x.cand) room (c.slots.eraseIdx k) }
-
-/-- The case in which slot `k`, which is `s`, holds one of `l`. -/
-def Case.keep (c : Case K) (k : Nat) (s : Slot K) (l : List (Entry K)) : Case K :=
-  { c with slots := c.slots.set k { s with entries := l } }
-
-/-- The first candidate in slot `k` with which something is left, that case, and the candidates after it. -/
-def Case.next (W : World K) (c : Case K) (k : Nat) (s : Slot K) : List (Entry K) → Option (Case K × List (Entry K))
-  | [] => none
-  | e :: l => match (c.put W k s e).settle with
-    | none => c.next W k s l
-    | some d => some (d, l)
-
-/-! ## When everything is decided -/
-
-/-- A set of prices, with what a jewel and the needs are worth. -/
-structure Lane (K : Nat) where
-  price : Row K
-  socket : Int
-  need : Int
-
-def World.lane (W : World K) (p : Row K) : Lane K := ⟨p, W.socket p, p.worth W.need⟩
-
-/-- What a lane leaves of a case without open slots. Below zero there is nothing left. -/
-def Lane.over (l : Lane K) (base : Row K) (free : Nat) : Int := l.price.worth base + l.socket * free - l.need
-
-/-- A case that has been closed before: the open slots, with everything that can go in them. -/
-structure Known (K : Nat) where
-  slots : List (Nat × Group)
-  base : Row K
-  free : Nat
-
-def Known.start (W : World K) (k : Known K) : Case K where
-  base := k.base
-  free := k.free
-  worn := []
-  slots := k.slots.map fun x => ⟨x.1, x.2, [], W.entries x.2⟩
-  room := []
-
-/-- Is `c` no better than the known case? -/
-def Known.covers (k : Known K) (c : Case K) : Bool :=
-  c.slots.map (fun s => (s.rank, s.group)) = k.slots && c.free ≤ k.free && c.base.atMost k.base
-
-/-- The tree of cases. -/
-inductive Tree (K : Nat) where
-  /-- Use these prices, and go on with what they leave. -/
-  | price (p : Row K) (next : Tree K)
-  /-- The first candidate in slot `k` that is not closed by itself: one tree if it is worn, and one if it is not. -/
-  | wear (k : Nat) (child next : Tree K)
-  /-- All candidates in slot `k` are closed by themselves. -/
-  | done (k : Nat)
-  /-- This is a known case. -/
-  | use (i : Nat)
-  /-- Try all candidates in the last open slot, first with these lanes. -/
-  | last (lanes : List Nat) (next : Tree K)
-  /-- Try all ways to fill the sockets of the `k`-th worn piece, first with these lanes. -/
-  | fill (k : Nat) (exact : Bool) (lanes : List Nat) (next : Tree K)
-  /-- After `last` and `fill`: the tree for the first one that the lanes leave, and what comes after it. -/
-  | one (child next : Tree K)
-  /-- The lanes close the rest. -/
-  | rest
-
-/-- What a tree has to show. -/
-inductive Job (K : Nat) where
-  /-- This case is closed. -/
-  | case (c : Case K)
-  /-- This case, without open slots, is closed with each of these in addition. The lanes come with what they leave of it. -/
-  | each (c : Case K) (l : List (Cand K)) (lanes : List (Int × Lane K))
-
-/-- `c` with one more piece, where nothing is open any more. -/
-def Case.leaf (c : Case K) (p : Cand K) : Case K := ⟨c.base.add p.row, c.free + p.sockets, p :: c.worn, [], []⟩
-
-/-- `c` without the piece `p`, which is the `k`-th one worn. -/
-def Case.without (c : Case K) (k : Nat) (p : Cand K) : Case K :=
-  { c with base := c.base.sub p.row, free := c.free - p.sockets, worn := c.worn.eraseIdx k }
-
-def closes (lanes : List (Int × Lane K)) (p : Cand K) : Bool := lanes.any fun x => x.1 + p.worth x.2.price x.2.socket < 0
-
-/-- The first that the lanes don't close, and those after it. -/
-def firstLeft (lanes : List (Int × Lane K)) : List (Cand K) → Option (Cand K × List (Cand K))
-  | [] => none
-  | p :: l => if closes lanes p then firstLeft lanes l else some (p, l)
-
-def pickLanes (all : Array (Lane K)) (c : Case K) (l : List Nat) : List (Int × Lane K) :=
-  l.filterMap fun i => all[i]?.map fun x => (x.over c.base c.free, x)
-
-/-- Goes through a tree. `true`: every case is closed. -/
-def check (W : World K) (lanes : Array (Lane K)) (known : Array (Known K)) : Tree K → Job K → Bool
-  | .price p next, .case c => (List.finRange K).all (fun i => 0 ≤ p[i]) && match (c.price W p).tighten.settle with
-    | none => true
-    | some c => check W lanes known next (.case c)
-  | .wear k child next, .case c => match c.slots[k]? with
-    | none => false
-    | some s => match c.next W k s s.entries with
-      | none => true
-      | some (d, l) => check W lanes known child (.case d) && check W lanes known next (.case (c.keep k s l))
-  | .done k, .case c => match c.slots[k]? with
-    | none => false
-    | some s => (c.next W k s s.entries).isNone
-  | .use i, .case c => match known[i]? with
-    | none => false
-    | some x => x.covers c
-  | .last l next, .case c => match c.slots with
-    | [s] => check W lanes known next (.each c (s.entries.map (·.cand)) (pickLanes lanes c l))
-    | _ => false
-  | .fill k exact l next, .case c => c.slots.isEmpty && match c.worn[k]? with
-    | none => false
-    | some p =>
-      let c := c.without k p
-      let l := pickLanes lanes c l
-      check W lanes known next (.each c ((W.fill exact p fun r n => closes l (bare n r)).map full) l)
-  | .one child next, .each c l x => match firstLeft x l with
-    | none => true
-    | some (p, l) => check W lanes known child (.case (c.leaf p)) && check W lanes known next (.each c l x)
-  | .rest, .each _ l x => (firstLeft x l).isNone
-  | _, _ => false
-
-/-! ## What it means that a case is closed -/
-
-/-- What has to be true of the parts of a `World`. `holds p r`: with the right jewels, `p` can bring `r`. `agree`: these
-can be worn together, as far as `clash` is concerned. -/
-structure Sound (W : World K) where
-  holds : Cand K → Row K → Prop
-  agree : List (Cand K) → Prop
-  covered : ∀ {p r}, holds p r → ∃ G : List (Row K), (∀ g ∈ G, g ∈ W.gems) ∧ G.length ≤ p.sockets ∧
-    ∀ i : Fin K, r[i] ≤ p.row[i] + (G.map (·[i])).sum
-  fewer : ∀ {l m}, (∀ x ∈ l, x ∈ m) → agree m → agree l
-  clash : ∀ {l p}, W.clash l p = true → ¬ agree (p :: l)
-  fill : ∀ {exact p prune r}, holds p r → (∃ q ∈ W.fill exact p prune, ∀ i : Fin K, r[i] ≤ q[i]) ∨
-    ∃ (q : Row K) (n : Nat) (G : List (Row K)), prune q n = true ∧ (∀ g ∈ G, g ∈ W.gems) ∧ G.length ≤ n ∧
-      ∀ i : Fin K, r[i] ≤ q[i] + (G.map (·[i])).sum
-  whole : ∀ r, holds (full r) r
-  whole_agree : ∀ {r l}, agree l → agree (full r :: l)
-
-/-- What an open slot holds, and what that brings with its jewels. -/
-structure Choice (K : Nat) where
-  rank : Nat
-  group : Group
-  entry : Entry K
-  row : Row K
-
-/-- `l` and `m` go together, one by one. -/
-inductive Along (R : α → β → Prop) : List α → List β → Prop
-  | nil : Along R [] []
-  | cons {a b l m} : R a b → Along R l m → Along R (a :: l) (b :: m)
-
-/-- No loss is below its bound. -/
-def Over (low loss : List Int) : Prop := ∀ (j : Nat) (a : Int), low[j]? = some a → ∃ b, loss[j]? = some b ∧ a ≤ b
-
-/-- `x` is something the slot can hold. -/
-def Has (s : Slot K) (x : Choice K) : Prop := s.rank = x.rank ∧ s.group = x.group ∧ x.entry ∈ s.entries ∧ Over s.low x.entry.loss
-
-/-- A choice for every open slot that gets what is needed. `worn`: the pieces that are worn already, and what each of them
-brings. `extra`: the jewels in the sockets of pieces the case doesn't name. -/
-structure Solves {W : World K} (S : Sound W) (c : Case K) (l : List (Choice K)) (worn : List (Cand K × Row K)) (extra : List (Row K)) : Prop where
-  slots : Along Has c.slots l
-  known : ∀ x ∈ l, ⟨x.entry.cand, []⟩ ∈ W.entries x.group
-  holds : ∀ x ∈ l, S.holds x.entry.cand x.row
-  fits : l.Pairwise fun x y => fits x.rank x.entry.cand y.rank y.entry.cand
-  same : worn.map (·.1) = c.worn
-  wornHolds : ∀ x ∈ worn, S.holds x.1 x.2
-  gems : ∀ g ∈ extra, g ∈ W.gems
-  free : extra.length + (worn.map fun x => (x.1.sockets : Int)).sum ≤ c.free
-  agree : S.agree (l.map (·.entry.cand) ++ c.worn)
-  room : ∀ (j : Nat) (r : Int), c.room[j]? = some r → (l.map fun x => x.entry.loss.getD j 0).sum ≤ r
-  meets : ∀ i : Fin K, W.need[i] + (worn.map (·.1.row[i])).sum ≤
-    c.base[i] + (worn.map (·.2[i])).sum + (extra.map (·[i])).sum + (l.map (·.row[i])).sum
-
-/-- No choice gets what is needed. -/
-def Closed {W : World K} (S : Sound W) (c : Case K) : Prop := ∀ l worn extra, ¬ Solves S c l worn extra
-
-/-! ## Lists -/
-
-theorem Along.length {R : α → β → Prop} {l m} (h : Along R l m) : l.length = m.length := by
-  induction h with
-  | nil => rfl
-  | cons _ _ ih => simp [ih]
-
-theorem Along.imp {R S : α → β → Prop} {l m} (h : Along R l m) (f : ∀ a ∈ l, ∀ b ∈ m, R a b → S a b) : Along S l m := by
-  induction h with
-  | nil => exact .nil
-  | cons h _ ih => exact .cons (f _ (by simp) _ (by simp) h) (ih fun a ha b hb => f a (by simp [ha]) b (by simp [hb]))
-
-theorem Along.map {R : γ → δ → Prop} (f : α → γ) (g : β → δ) {l m} (h : Along (fun a b => R (f a) (g b)) l m) : Along R (l.map f) (m.map g) := by
-  induction h with
-  | nil => exact .nil
-  | cons h _ ih => exact .cons h ih
-
-theorem Along.get {R : α → β → Prop} {l m} (h : Along R l m) {k : Nat} {a : α} (ha : l[k]? = some a) :
-    ∃ b, m[k]? = some b ∧ R a b ∧ Along R (l.eraseIdx k) (m.eraseIdx k) ∧ ∀ c, R c b → Along R (l.set k c) m := by
-  induction h generalizing k with
-  | nil => simp at ha
-  | cons h t ih => cases k with
-    | zero => simp at ha; subst ha; exact ⟨_, rfl, h, t, fun c hc => .cons hc t⟩
-    | succ k =>
-      obtain ⟨b, h1, h2, h3, h4⟩ := ih (by simpa using ha)
-      exact ⟨b, by simpa using h1, h2, .cons h h3, fun c hc => .cons h (h4 c hc)⟩
-
-theorem Along.right {R : α → β → Prop} {l m} (h : Along R l m) {b : β} (hb : b ∈ m) : ∃ a ∈ l, R a b := by
-  induction h with
-  | nil => simp at hb
-  | cons h _ ih =>
-    rcases List.mem_cons.mp hb with rfl | hb
-    · exact ⟨_, by simp, h⟩
-    · obtain ⟨a, h1, h2⟩ := ih hb; exact ⟨a, by simp [h1], h2⟩
-
 theorem sum_eraseIdx {l : List α} {f : α → Int} {k : Nat} {x : α} (h : l[k]? = some x) :
     (l.map f).sum = f x + ((l.eraseIdx k).map f).sum := by
   induction l generalizing k with
@@ -600,714 +248,432 @@ theorem mem_eraseIdx {l : List α} {k : Nat} {x y : α} (h : l[k]? = some x) (hy
       · simp
       · rcases ih h hy with h | h <;> simp [h]
 
-theorem map_eraseIdx (f : α → β) (l : List α) (k : Nat) : (l.map f).eraseIdx k = (l.eraseIdx k).map f := by
-  induction l generalizing k with
-  | nil => rfl
-  | cons a l ih => cases k <;> simp [ih]
+/-! ## Cases -/
 
-theorem fits_symm (r t : Nat) (p q : Cand K) : fits r p t q = fits t q r p := by
-  unfold fits
-  grind
+/-- A set of prices, with what the needs are worth at them, and what the jewels of each kind of piece are worth at most. -/
+structure Lane (K : Nat) where
+  price : Row K
+  need : Int
+  jewels : Array Int
 
-theorem pairwise_eraseIdx {l : List α} {R : α → α → Prop} (symm : ∀ x y, R x y → R y x) (h : l.Pairwise R) {k : Nat} {x y : α}
-    (hk : l[k]? = some x) (hy : y ∈ l.eraseIdx k) : R x y := by
-  induction l generalizing k with
-  | nil => simp at hk
-  | cons a l ih =>
-    obtain ⟨h1, h2⟩ := List.pairwise_cons.mp h
-    cases k with
-    | zero => simp at hk hy; subst hk; exact h1 y hy
-    | succ k =>
-      simp at hk hy
-      rcases hy with rfl | hy
-      · exact symm _ _ (h1 x (List.mem_of_getElem? hk))
-      · exact ih h2 hk hy
+/-- What the checker knows about the problem. Pieces have numbers: `rows` is what they bring without their jewels, pieces
+with the same key can't be worn together unless it is 0, and `kinds` says which of them ask the same of their jewels.
+`gems`: jewels as good as any other. `unit`: what jewels bring comes in multiples of this. `jewels`: what those of each
+kind are worth. `clash`: can this not be worn with these? `fill`: a piece with all its jewels, in every way that the
+prices don't rule out. They come with what they leave of the case without the piece. -/
+structure World (K : Nat) where
+  need : Row K
+  gems : List (Row K)
+  unit : Row K
+  rows : Array (Row K)
+  keys : Array Nat
+  kinds : Array Nat
+  sockets : Array Nat
+  jewels : Row K → Array Int
+  clash : List Nat → Option (Nat → Bool)
+  fill : Bool → Nat → List (Int × Lane K) → List (Row K)
 
-/-! ## Taking out what falls short is safe -/
+def World.row (W : World K) (i : Nat) : Row K := W.rows.getD i .zero
+def World.key (W : World K) (i : Nat) : Nat := W.keys.getD i 0
+def World.lane (W : World K) (p : Row K) : Lane K := ⟨p, p.worth W.need, W.jewels p⟩
+/-- What the jewels of a piece are worth at most, and the piece with them. -/
+def Lane.filling (W : World K) (x : Lane K) (i : Nat) : Int := x.jewels.getD (W.kinds.getD i 0) 0
+def Lane.worth (W : World K) (x : Lane K) (i : Nat) : Int := x.price.worth (W.row i) + x.filling W i
 
-theorem minus_get {x y : List Int} {j : Nat} {v : Int} (h : (minus x y)[j]? = some v) : ∃ a b, x[j]? = some a ∧ y[j]? = some b ∧ v = a - b := by
-  unfold minus at h
-  rw [List.getElem?_zipWith] at h
-  match hx : x[j]?, hy : y[j]? with
-  | some a, some b => simp [hx, hy] at h; exact ⟨a, b, rfl, rfl, h.symm⟩
-  | none, _ => simp [hx] at h
-  | some _, none => simp [hx, hy] at h
+/-- An open slot, or several that hold the same kind of things: `count` of the pieces `ids`. `loss`: for each of the latest
+prices, how far each piece falls short of the best that it can be compared to. `low`: no piece falls short by less. -/
+structure Slot where
+  count : Nat
+  ids : Array Nat
+  loss : List (Array Int)
+  low : List Int
 
-theorem within_iff {l r : List Int} : within l r = true ↔ ∀ (j : Nat) (a b : Int), l[j]? = some a → r[j]? = some b → a ≤ b := by
-  induction l generalizing r with
-  | nil => simp [within]
-  | cons x l ih => cases r with
-    | nil => simp [within]
-    | cons y r =>
-      simp only [within, Bool.and_eq_true, decide_eq_true_eq, ih]
-      constructor
-      · rintro ⟨h1, h2⟩ (_ | j) a b ha hb
-        · simp at ha hb; omega
-        · exact h2 j a b (by simpa using ha) (by simpa using hb)
-      · intro h
-        exact ⟨h 0 x y rfl rfl, fun j a b ha hb => h (j + 1) a b (by simpa using ha) (by simpa using hb)⟩
+/-- A case: what is worn, the latest piece first, and what is still open. `base` is what the worn pieces bring without
+their jewels. `room`: for each of the latest prices, what the open slots together can fall short by. -/
+structure Case (K : Nat) where
+  base : Row K
+  worn : List Nat
+  slots : List Slot
+  room : List Int
 
-/-- What is left of the room when the other slots fall short by at least as much as they have to. -/
-theorem here_get {l : List (Slot K)} {m : List (Choice K)} (h : Along Has l m) {room : List Int} {j : Nat} {v : Int}
-    (hv : (l.foldl (fun r t => minus r t.low) room)[j]? = some v) :
-    ∃ r, room[j]? = some r ∧ v + (m.map fun x => x.entry.loss.getD j 0).sum ≥ r := by
-  induction h generalizing room with
-  | nil => exact ⟨v, hv, by simp⟩
-  | cons h _ ih =>
-    obtain ⟨r, h1, h2⟩ := ih hv
-    obtain ⟨a, b, h3, h4, rfl⟩ := minus_get h1
-    obtain ⟨x, h5, h6⟩ := h.2.2.2 j b h4
-    refine ⟨a, h3, ?_⟩
-    simp only [List.map_cons, List.sum_cons, List.getD_eq_getElem?_getD, h5, Option.getD_some] at *
-    omega
+/-- How many prices a case remembers. -/
+def memory : Nat := 4
 
-theorem trim_sound {keep : Slot K → Entry K → Bool} {l : List (Slot K)} {m : List (Choice K)} (h : Along Has l m) {room : List Int}
-    (hr : ∀ (j : Nat) (r : Int), room[j]? = some r → (m.map fun x => x.entry.loss.getD j 0).sum ≤ r)
-    (hk : ∀ s ∈ l, ∀ x ∈ m, Has s x → keep s x.entry = true) : Along Has (trim keep room l) m := by
-  induction h generalizing room with
-  | nil => exact .nil
-  | @cons s x l m h t ih =>
-    simp only [List.map_cons, List.sum_cons] at hr
-    refine .cons ⟨h.1, h.2.1, List.mem_filter.mpr ⟨h.2.2.1, ?_⟩, h.2.2.2⟩ (ih (fun j r e => ?_) fun s hs x hx => hk s (by simp [hs]) x (by simp [hx]))
-    · rw [Bool.and_eq_true]
-      refine ⟨within_iff.mpr fun j a b ha hb => ?_, hk s (by simp) x (by simp) h⟩
-      obtain ⟨r, h1, h2⟩ := here_get t hb
-      have := hr j r h1
-      simp only [List.getD_eq_getElem?_getD, ha, Option.getD_some] at *
-      omega
-    · obtain ⟨a, b, h1, h2, rfl⟩ := minus_get e
-      obtain ⟨y, h3, h4⟩ := h.2.2.2 j b h2
-      have := hr j a h1
-      simp only [List.getD_eq_getElem?_getD, h3, Option.getD_some] at *
-      omega
+/-! ## Taking out what falls short -/
 
-theorem relow_sound {s : Slot K} {x : Choice K} (h : Has s x) : Has s.relow x := by
-  unfold Slot.relow
-  split
-  · exact h
-  · next e l he =>
-    refine ⟨h.1, h.2.1, h.2.2.1, ?_⟩
-    have key (l : List (Entry K)) (m : List Int) : (∀ (j : Nat) (a : Int), (l.foldl (fun m x => m.zipWith min x.loss) m)[j]? = some a → ∃ b, m[j]? = some b ∧ a ≤ b) ∧
-        ∀ y ∈ l, Over (l.foldl (fun m x => m.zipWith min x.loss) m) y.loss := by
-      induction l generalizing m with
-      | nil => exact ⟨fun j a h => ⟨a, h, Int.le_refl a⟩, by simp⟩
-      | cons z l ih =>
-        obtain ⟨h1, h2⟩ := ih (m.zipWith min z.loss)
-        have both (j : Nat) (a : Int) (h : (m.zipWith min z.loss)[j]? = some a) : ∃ b c, m[j]? = some b ∧ z.loss[j]? = some c ∧ a = min b c := by
-          rw [List.getElem?_zipWith] at h
-          match hx : m[j]?, hy : z.loss[j]? with
-          | some b, some c => simp [hx, hy] at h; exact ⟨b, c, rfl, rfl, h.symm⟩
-          | none, _ => simp [hx] at h
-          | some _, none => simp [hx, hy] at h
-        simp only [List.foldl_cons]
-        refine ⟨fun j a h => ?_, fun y hy j a h => ?_⟩
-        · obtain ⟨b, h3, h4⟩ := h1 j a h
-          obtain ⟨p, q, h5, h6, rfl⟩ := both j b h3
-          exact ⟨p, h5, by omega⟩
-        · rcases List.mem_cons.mp hy with rfl | hy
-          · obtain ⟨b, h3, h4⟩ := h1 j a h
-            obtain ⟨p, q, h5, h6, rfl⟩ := both j b h3
-            exact ⟨q, h6, by omega⟩
-          · exact h2 y hy j a h
-    obtain ⟨h1, h2⟩ := key l (e.loss.take memory)
-    have hx := h.2.2.1
-    rw [he] at hx
-    rcases List.mem_cons.mp hx with hx | hx
-    · intro j a ha
-      obtain ⟨b, h3, h4⟩ := h1 j a ha
-      rw [List.getElem?_take] at h3
-      split at h3
-      · exact ⟨b, by rw [hx]; exact h3, h4⟩
-      · simp at h3
-    · exact h2 _ hx
+/-- Leaves what is in these places. -/
+def Slot.select (s : Slot) (keep : Array Nat) : Slot :=
+  if keep.size = s.ids.size then s else
+  { s with ids := keep.map (s.ids.getD · 0), loss := s.loss.map fun l => keep.map (l.getD · 0) }
 
-variable {W : World K} {S : Sound W}
+/-- The places where nothing is above its bound. -/
+def within : List (Array Int) → List Int → Array Nat → Array Nat
+  | l :: ls, m :: ms, keep => within ls ms (keep.filter fun q => l.getD q 0 ≤ m)
+  | _, _, keep => keep
 
-/-- The same choice in a case that only differs in its slots. -/
-theorem Solves.slots_to {c : Case K} {l worn extra} (h : Solves S c l worn extra) {slots : List (Slot K)} (hs : Along Has slots l) :
-    Solves S { c with slots := slots } l worn extra := { h with slots := hs }
+/-- What is left of the room when all slots fall short by as little as they can. -/
+def Case.left (c : Case K) : List Int := c.slots.foldl (fun r s => r.zipWith (fun a b => a - s.count * b) s.low) c.room
 
-theorem Solves.tighten {c : Case K} {l worn extra} (h : Solves S c l worn extra) : Solves S c.tighten l worn extra :=
-  h.slots_to (trim_sound h.slots h.room fun _ _ _ _ _ => rfl)
+/-- The places of the pieces that don't clash and don't fall short by more than what is `left`. -/
+def Slot.near (s : Slot) (left : List Int) (clash : Option (Nat → Bool)) : Array Nat :=
+  let keep := within s.loss (left.zipWith (· + ·) s.low) (.range s.ids.size)
+  match clash with
+  | none => keep
+  | some f => keep.filter fun q => !f (s.ids.getD q 0)
 
-theorem Solves.settle {c : Case K} {l worn extra} (h : Solves S c l worn extra) : ∃ d, c.settle = some d ∧ Solves S d l worn extra := by
-  have full {c : Case K} (h : Solves S c l worn extra) : ¬ c.slots.any (·.entries.isEmpty) = true := fun e => by
-    obtain ⟨s, h1, h2⟩ := List.any_eq_true.mp e
-    have : ∀ {a : List (Slot K)} {m : List (Choice K)}, Along Has a m → s ∈ a → False := fun h => by
-      induction h with
-      | nil => simp
-      | cons h _ ih =>
-        intro hs
-        rcases List.mem_cons.mp hs with rfl | hs
-        · have := h.2.2.1; rw [List.isEmpty_iff.mp h2] at this; simp at this
-        · exact ih hs
-    exact this h.slots h1
-  unfold Case.settle
-  rw [ite_eq_right (full h)]
-  split
-  · exact ⟨_, rfl, h⟩
-  · have h' : Solves S ({ c with slots := c.slots.map Slot.relow } : Case K).tighten l worn extra := by
-      refine (h.slots_to ?_).tighten
-      have := Along.map (R := Has) Slot.relow id (h.slots.imp fun _ _ _ _ h => relow_sound h)
-      simpa using this
-    dsimp only
-    rw [ite_eq_right (full h')]
-    exact ⟨_, rfl, h'⟩
+/-- Leaves the pieces that don't clash and don't fall short by more than the room, less what the others fall short by at least. -/
+def Case.tighten (clash : Option (Nat → Bool)) (c : Case K) : Case K :=
+  let left := c.left
+  { c with slots := c.slots.map fun s => s.select (s.near left clash) }
 
-theorem closed_of_settle {c : Case K} (h : ∀ d, c.settle = some d → Closed S d) : Closed S c := fun l worn extra hs => by
-  obtain ⟨d, h1, h2⟩ := hs.settle
-  exact h d h1 l worn extra h2
+def least (l : Array Int) : Int := l.foldl min (l.getD 0 0)
+def Slot.relow (s : Slot) : Slot := { s with low := s.loss.map least }
+
+/-- `none`: some slot has nothing left, so the case is closed. -/
+def Case.settle (c : Case K) : Option (Case K) :=
+  if c.slots.any (·.ids.isEmpty) then none
+  else if c.slots.length ≤ 1 then some c
+  else
+    let c := { c with slots := c.slots.map Slot.relow }.tighten none
+    if c.slots.any (·.ids.isEmpty) then none else some c
 
 /-! ## Prices -/
 
-theorem gem_worth {p : Row K} {g : Row K} (h : g ∈ W.gems) : p.worth g ≤ W.socket p := by
-  have := le_most (List.mem_map_of_mem (f := fun g => (p.worth g, ())) h)
-  unfold World.socket; omega
+/-- The most that pieces with these keys, and with all other keys, are compared to. -/
+structure Caps where
+  f1 : Nat
+  f2 : Nat
+  m1 : Int
+  m2 : Int
+  m3 : Int
 
-/-- Weak duality: at prices that are not negative, what gets what is needed is worth as much, and no jewel is worth more
-than the best one. -/
-theorem duality {p : Row K} (hp : ∀ i : Fin K, 0 ≤ p[i]) {G rows : List (Row K)} (hG : ∀ g ∈ G, g ∈ W.gems) {free : Nat} (len : G.length ≤ free)
-    {base : Row K} (meets : ∀ i : Fin K, W.need[i] ≤ base[i] + (G.map (·[i])).sum + (rows.map (·[i])).sum) :
-    p.worth W.need ≤ p.worth base + W.socket p * free + (rows.map p.worth).sum := by
-  have h1 : p.worth W.need ≤ p.worth base + (G.map p.worth).sum + (rows.map p.worth).sum := by
-    rw [← worth_sum, ← worth_sum, ← worth_add, ← worth_add]
-    refine worth_mono hp fun i => ?_
-    rw [Row.add_get, Row.add_get, sum_get, sum_get]
-    exact meets i
-  have h2 := sum_le (f := p.worth) (g := fun _ => W.socket p) fun g hg => gem_worth (p := p) (hG g hg)
-  rw [sum_const] at h2
-  have h3 : W.socket p * G.length ≤ W.socket p * free := Int.mul_le_mul_of_nonneg_left (by omega) (by unfold World.socket; omega)
-  omega
+def Caps.get (c : Caps) (key : Nat) : Int := if key ≠ 0 ∧ key = c.f1 then c.m1 else if key ≠ 0 ∧ key = c.f2 then c.m2 else c.m3
+/-- At most what so many pieces with different keys are compared to together. -/
+def Caps.total (c : Caps) : Nat → Int
+  | 0 => 0
+  | 1 => c.m1
+  | 2 => c.m1 + c.m2
+  | n + 3 => c.m1 + c.m2 + c.m3 + n * c.m1
+/-- That is true if this is. -/
+def Caps.fine (c : Caps) : Bool := c.m2 ≤ c.m1 && c.m3 ≤ c.m2 && (c.f1 ≠ c.f2 || c.f1 = 0)
 
-/-- What worn pieces bring, as jewels. -/
-theorem worn_gems (S : Sound W) {worn : List (Cand K × Row K)} (h : ∀ x ∈ worn, S.holds x.1 x.2) :
-    ∃ G : List (Row K), (∀ g ∈ G, g ∈ W.gems) ∧ G.length ≤ (worn.map fun x => (x.1.sockets : Int)).sum ∧
-      ∀ i : Fin K, (worn.map (·.2[i])).sum ≤ (worn.map (·.1.row[i])).sum + (G.map (·[i])).sum := by
-  induction worn with
-  | nil => exact ⟨[], by simp, by simp, by simp⟩
+/-- Less than any piece is worth. -/
+def bottom : Int := -2147483648
+/-- The best three pieces with different keys, and the first two of these. -/
+def Caps.best (key : Nat → Nat) (v : Array Int) : Nat → Nat → Nat → Int → Int → Int → Caps
+  | 0, f1, f2, m1, m2, m3 => ⟨f1, f2, m1, m2, m3⟩
+  | q + 1, f1, f2, m1, m2, m3 =>
+    let x := v.getD q 0
+    if x ≤ m3 then best key v q f1 f2 m1 m2 m3 else
+    let k := key q
+    if k ≠ 0 ∧ k = f1 then best key v q f1 f2 (max m1 x) m2 m3
+    else if k ≠ 0 ∧ k = f2 then if x ≤ m1 then best key v q f1 f2 m1 (max m2 x) m3 else best key v q f2 f1 x m1 m3
+    else if m1 < x then best key v q k f1 x m1 m2
+    else if m2 < x then best key v q f1 k m1 x m2
+    else best key v q f1 f2 m1 m2 x
+
+/-- For `count` pieces. The key 0 can be there more than once. -/
+def Caps.of (count : Nat) (c : Caps) : Caps :=
+  let c := if c.f1 = 0 ∨ count = 1 then { c with m2 := c.m1, m3 := c.m1 } else if c.f2 = 0 ∨ count = 2 then { c with m3 := c.m2 } else c
+  if c.fine then c else ⟨0, 0, c.m1, c.m1, c.m1⟩
+
+/-- The slot with one more set of prices, and the most that it can bring. `none`: there are too few different pieces. -/
+def Slot.price (W : World K) (x : Lane K) (s : Slot) : Option (Int × Slot) :=
+  let v := s.ids.map (x.worth W)
+  let best := Caps.best (fun q => W.key (s.ids.getD q 0)) v s.ids.size 0 0 bottom bottom bottom
+  if s.ids.all fun i => let k := W.key i; k ≠ 0 && (1 < s.count && k = best.f1 || 2 < s.count && k = best.f2) then none else
+  let caps := best.of s.count
+  let loss := s.ids.zipWith (fun i y => caps.get (W.key i) - y) v
+  some (caps.total s.count, { s with loss := (loss :: s.loss).take memory, low := (least loss :: s.low).take memory })
+
+/-- What the prices leave of a case without open slots. Below zero there is nothing left. -/
+def Lane.over (W : World K) (x : Lane K) (base : Row K) (worn : List Nat) : Int := worn.foldl (fun s i => s + x.filling W i) (x.price.worth base - x.need)
+
+/-- A new set of prices. Every build is worth at most the sum of the best pieces, with the best jewels in every socket.
+What that is above the need is the room. -/
+def Case.price (W : World K) (x : Lane K) (c : Case K) : Option (Case K) := do
+  let slots ← c.slots.mapM (Slot.price W x)
+  return { c with slots := slots.map (·.2), room := ((x.over W c.base c.worn + (slots.map (·.1)).sum) :: c.room).take memory }
+
+/-! ## One more piece -/
+
+/-- Where `i` is, from place `q` on. -/
+def findPlace (l : Array Nat) (i q : Nat) : Option Nat := if h : q < l.size then if l[q] = i then some q else findPlace l i (q + 1) else none
+  termination_by l.size - q
+
+/-- The case in which slot `k`, which is `s`, holds the piece `i`, which is in place `q`. -/
+def Case.put (W : World K) (c : Case K) (k : Nat) (s : Slot) (i q : Nat) : Case K where
+  base := c.base.add (W.row i)
+  worn := i :: c.worn
+  slots := if s.count ≤ 1 then c.slots.eraseIdx k else
+    let key := W.key i
+    c.slots.set k { s.select ((Array.range s.ids.size).filter fun r => key = 0 || W.key (s.ids.getD r 0) ≠ key) with count := s.count - 1 }
+  room := c.room.zipWith (fun r l => r - l.getD q 0) s.loss
+
+/-- The same without what can't be worn any more. -/
+def Case.wear (W : World K) (c : Case K) (k : Nat) (s : Slot) (i q : Nat) : Case K := (c.put W k s i q).tighten (W.clash (i :: c.worn))
+
+/-- The case in which it does not hold that. -/
+def Case.skip (c : Case K) (k : Nat) (s : Slot) (i : Nat) : Case K :=
+  { c with slots := c.slots.set k (s.select ((Array.range s.ids.size).filter fun r => s.ids.getD r 0 ≠ i)) }
+
+/-! ## When everything is worn -/
+
+/-- As jewels come in steps, a little less of a rule can be as good as this. -/
+def World.round (W : World K) (base : Row K) : Row K :=
+  Vector.ofFn fun j => let u := W.unit[j]; let lack := W.need[j] - base[j]
+    if u ≤ 0 ∨ lack ≤ 0 then base[j] else W.need[j] + (-lack) / u * u
+
+/-- Do these prices close the case in which nothing is open? -/
+def closes (W : World K) (lanes : List (Lane K)) (base : Row K) (worn : List Nat) : Bool :=
+  let base := W.round base
+  lanes.any fun x => x.over W base worn < 0
+
+/-- Pieces that go in the same slot, halved again and again so that similar ones stay together. `v`: the most that one of
+them is worth, at each of several prices. `key`: the key of all of them, or 0. -/
+inductive Pile where
+  | one (i key : Nat) (v : Array Int)
+  | two (size key : Nat) (v : Array Int) (a b : Pile)
+
+def Pile.size : Pile → Nat | .one .. => 1 | .two n .. => n
+def Pile.key : Pile → Nat | .one _ k _ => k | .two _ k .. => k
+def Pile.v : Pile → Array Int | .one _ _ v => v | .two _ _ v .. => v
+def Pile.join (a b : Pile) : Pile := .two (a.size + b.size) (if a.key = b.key then a.key else 0) (a.v.zipWith max b.v) a b
+def joinAll : Option Pile → Option Pile → Option Pile
+  | some a, some b => some (a.join b)
+  | none, b => b
+  | a, none => a
+
+/-- What is at least `t` in column `k`, and the rest. -/
+def splitAt (k : Nat) (t : Int) (l : Array (Nat × Array Int)) (at_ : Nat) (yes no : Array (Nat × Array Int)) : Array (Nat × Array Int) × Array (Nat × Array Int) :=
+  if h : at_ < l.size then
+    let x := l[at_]
+    if t ≤ x.2.getD k 0 then splitAt k t l (at_ + 1) (yes.push x) no else splitAt k t l (at_ + 1) yes (no.push x)
+  else (yes, no)
+  termination_by l.size - at_
+
+/-- The column in which these three are the furthest apart. -/
+def widest (x y z : Array Int) : Nat → Nat → Int → Nat
+  | 0, best, _ => best
+  | k + 1, best, most =>
+    let a := x.getD k 0; let b := y.getD k 0; let c := z.getD k 0
+    let d := max a (max b c) - min a (min b c)
+    if most < d then widest x y z k k d else widest x y z k best most
+
+def Pile.make (key : Nat → Nat) : Nat → Array (Nat × Array Int) → Option Pile
+  | 0, l => l.foldl (fun p x => joinAll p (some (.one x.1 (key x.1) x.2))) none
+  | n + 1, l =>
+    if h : l.size ≤ 1 then l[0]?.map fun x => .one x.1 (key x.1) x.2 else
+    let x := l[0]
+    let k := widest x.2 l[l.size / 2].2 l[l.size - 1].2 x.2.size 0 0
+    let t : Int := (l.foldl (fun s x => s + (x.2.getD k 0 + 1073741824).toNat) (l.size - 1) / l.size : Nat) - 1073741824
+    let y := splitAt k t l 0 #[] #[]
+    if y.1.isEmpty || y.2.isEmpty then joinAll (make key n (l.extract 0 (l.size / 2))) (make key n (l.extract (l.size / 2) l.size))
+    else joinAll (make key n y.1) (make key n y.2)
+
+/-- Is this below zero in some column? -/
+@[specialize] def anyBelow (f : Nat → Int) : Nat → Bool
+  | 0 => false
+  | k + 1 => f k < 0 || anyBelow f k
+
+/-- What so many pieces from each of these piles are worth at most. -/
+def worthAll (k : Nat) : List (Nat × Pile) → Int
+  | [] => 0
+  | x :: l => x.1 * x.2.v.getD k 0 + worthAll k l
+
+/-- Do the prices close all ways to take so many pieces from these piles? `over`: what the prices leave without them. -/
+def tooLow (over : Array Int) (l : List (Nat × Pile)) : Bool := match l with
+  | [(1, a), (1, b)] => anyBelow (fun k => over.getD k 0 + a.v.getD k 0 + b.v.getD k 0) over.size
+  | [(1, a), (1, b), (1, c)] => anyBelow (fun k => over.getD k 0 + a.v.getD k 0 + b.v.getD k 0 + c.v.getD k 0) over.size
+  | l => anyBelow (fun k => over.getD k 0 + worthAll k l) over.size
+
+/-- Would two pieces have the same key? -/
+def twice : List (Nat × Pile) → Bool
+  | [] => false
+  | x :: l => (x.2.key ≠ 0 && (1 < x.1 || l.any (·.2.key = x.2.key))) || twice l
+
+/-- `c` pieces from `p` too. The largest pile comes first. -/
+def addPile (c : Nat) (p : Pile) (l : List (Nat × Pile)) : List (Nat × Pile) := match c, l with
+  | 0, l => l
+  | c + 1, [] => [(c + 1, p)]
+  | c + 1, x :: l => if x.2.size ≤ p.size then (c + 1, p) :: x :: l else x :: addPile (c + 1) p l
+
+def Pile.nodes : Pile → Nat | .one .. => 1 | .two _ _ _ a b => a.nodes + b.nodes + 1
+def heft : List (Nat × Pile) → Nat | [] => 0 | x :: l => x.2.nodes + heft l
+
+/-- Can't all of these be worn together with those? -/
+def clashes (W : World K) : List Nat → List Nat → Bool
+  | [], _ => false
+  | i :: l, worn => (match W.clash worn with | none => false | some f => f i) || clashes W l (i :: worn)
+
+theorem heft_add (c : Nat) (p : Pile) (l : List (Nat × Pile)) : heft (addPile c p l) ≤ p.nodes + heft l := by
+  induction l with
+  | nil => cases c <;> simp [addPile, heft]
   | cons x l ih =>
-    obtain ⟨G, h1, h2, h3⟩ := ih fun y hy => h y (by simp [hy])
-    obtain ⟨H, h4, h5, h6⟩ := S.covered (h x (by simp))
-    refine ⟨H ++ G, fun g hg => ?_, ?_, fun i => ?_⟩
-    · rcases List.mem_append.mp hg with hg | hg
-      · exact h4 g hg
-      · exact h1 g hg
-    · simp only [List.length_append, List.map_cons, List.sum_cons]; omega
-    · have := h3 i
-      have := h6 i
-      simp only [List.map_append, List.sum_append, List.map_cons, List.sum_cons]; omega
+    match c with
+    | 0 => simp [addPile]
+    | c + 1 =>
+      rw [addPile]
+      split
+      · simp only [heft]; omega
+      · simp only [heft]; omega
 
-theorem Solves.gather {c : Case K} {l worn extra} (h : Solves S c l worn extra) :
-    ∃ G : List (Row K), (∀ g ∈ G, g ∈ W.gems) ∧ G.length ≤ c.free ∧
-      ∀ i : Fin K, W.need[i] ≤ c.base[i] + (G.map (·[i])).sum + (l.map (·.row[i])).sum := by
-  obtain ⟨G, h1, h2, h3⟩ := worn_gems S h.wornHolds
-  refine ⟨extra ++ G, fun g hg => ?_, ?_, fun i => ?_⟩
-  · rcases List.mem_append.mp hg with hg | hg
-    · exact h.gems g hg
-    · exact h1 g hg
-  · have := h.free; simp only [List.length_append]; omega
-  · have := h3 i
-    have := h.meets i
-    simp only [List.map_append, List.sum_append]; omega
+theorem heft_split (c j : Nat) (a b : Pile) (l : List (Nat × Pile)) (n k : Nat) (v : Array Int) :
+    heft (addPile j a (addPile (c - j) b l)) < heft ((c, .two n k v a b) :: l) := by
+  have h1 := heft_add j a (addPile (c - j) b l)
+  have h2 := heft_add (c - j) b l
+  simp only [heft, Pile.nodes]; omega
 
-/-- All of a choice but the losses. -/
-def Choice.view (x : Choice K) : Nat × Group × Cand K × Row K := (x.rank, x.group, x.entry.cand, x.row)
+/-- All ways to take so many pieces from each of these piles that the prices don't close. -/
+def takeAll (over : Array Int) (ok : List Nat → Bool) (l : List (Nat × Pile)) (out : List (List Nat)) : List (List Nat) :=
+  if tooLow over l || twice l then out else
+  match l with
+  | [] => if ok [] then [] :: out else out
+  | (c, .one i k v) :: l =>
+    let ids := ((c, Pile.one i k v) :: l).flatMap fun x => match x.2 with | .one i .. => List.replicate x.1 i | .two .. => []
+    if ok ids then ids.mergeSort :: out else out
+  | (c, .two _ _ _ a b) :: l =>
+    if c = 1 then takeAll over ok (addPile 1 a l) (takeAll over ok (addPile 1 b l) out) else
+    (List.range (c + 1)).foldl (fun out j => takeAll over ok (addPile j a (addPile (c - j) b l)) out) out
+  termination_by heft l
+  decreasing_by
+    · have := heft_add 1 b l; simp only [heft, Pile.nodes]; omega
+    · have := heft_add 1 a l; simp only [heft, Pile.nodes]; omega
+    · exact heft_split ..
 
-/-- The same choice in another case, with other losses. -/
-theorem Solves.change {c d : Case K} {l m worn extra} (h : Solves S c l worn extra) (same : m.map Choice.view = l.map Choice.view)
-    (slots : Along Has d.slots m) (room : ∀ (j : Nat) (r : Int), d.room[j]? = some r → (m.map fun x => x.entry.loss.getD j 0).sum ≤ r)
-    (base : d.base = c.base) (free : d.free = c.free) (hw : d.worn = c.worn) : Solves S d m worn extra := by
-  have all {P : Nat × Group × Cand K × Row K → Prop} (h : ∀ x ∈ l, P x.view) : ∀ x ∈ m, P x.view := fun x hx => by
-    have := List.mem_map_of_mem (f := Choice.view) hx
-    rw [same] at this
-    obtain ⟨y, h1, h2⟩ := List.mem_map.mp this
-    rw [← h2]; exact h y h1
-  have maps {β : Type} (f : Nat × Group × Cand K × Row K → β) : m.map (fun x => f x.view) = l.map (fun x => f x.view) := by
-    have := congrArg (List.map f) same
-    simpa [Function.comp_def] using this
-  refine ⟨slots, all (P := fun v => ⟨v.2.2.1, []⟩ ∈ W.entries v.2.1) h.known, all (P := fun v => S.holds v.2.2.1 v.2.2.2) h.holds, ?_,
-    by rw [hw]; exact h.same, h.wornHolds, h.gems, by rw [free]; exact h.free, ?_, room, fun i => ?_⟩
-  · have e (l : List (Choice K)) : (l.Pairwise fun x y => BuildProof.fits x.rank x.entry.cand y.rank y.entry.cand) ↔
-        (l.map Choice.view).Pairwise fun v w => BuildProof.fits v.1 v.2.2.1 w.1 w.2.2.1 := by
-      rw [List.pairwise_map]; rfl
-    rw [e, same, ← e]; exact h.fits
-  · rw [hw, show m.map (·.entry.cand) = l.map (·.entry.cand) from maps fun v => v.2.2.1]; exact h.agree
-  · rw [base, show m.map (·.row[i]) = l.map (·.row[i]) from maps fun v => v.2.2.2[i]]; exact h.meets i
+/-- What is left of the last slot at these prices. -/
+def Case.sets (W : World K) (c : Case K) (s : Slot) (lanes : List (Lane K)) : List (List Nat) :=
+  let l := lanes.toArray
+  match Pile.make W.key s.ids.size (s.ids.map fun i => (i, l.map fun x => x.worth W i)) with
+  | none => []
+  | some p => takeAll (l.map fun x => x.over W c.base c.worn)
+      (fun ids => !clashes W ids c.worn && !closes W lanes (ids.foldl (fun b i => b.add (W.row i)) c.base) (ids ++ c.worn)) [(s.count, p)] []
 
-theorem Solves.price {c : Case K} {l worn extra} (h : Solves S c l worn extra) {p : Row K} (hp : ∀ i : Fin K, 0 ≤ p[i]) :
-    ∃ m, Solves S (c.price W p) m worn extra := by
-  let socket := W.socket p
-  let weigh (s : Slot K) := s.entries.map fun e => (e.cand.worth p socket, e)
-  let new (s : Slot K) : Slot K := { s with low := 0 :: s.low, entries := (weigh s).map fun x => ⟨x.2.cand, (most (weigh s) - x.1) :: x.2.loss⟩ }
-  have key {slots : List (Slot K)} {l : List (Choice K)} (h : Along Has slots l) : ∃ m, Along Has (slots.map new) m ∧ m.map Choice.view = l.map Choice.view ∧
-      (∀ j, (m.map fun x => x.entry.loss.getD (j + 1) 0).sum = (l.map fun x => x.entry.loss.getD j 0).sum) ∧
-      (m.map fun x => x.entry.loss.getD 0 0).sum = (slots.map fun s => most (weigh s)).sum - (l.map fun x => x.entry.cand.worth p socket).sum := by
-    induction h with
-    | nil => exact ⟨[], .nil, rfl, by simp, by simp⟩
-    | @cons s x _ _ h _ ih =>
-      obtain ⟨m, h1, h2, h3, h4⟩ := ih
-      have mem : (x.entry.cand.worth p socket, x.entry) ∈ weigh s := List.mem_map_of_mem h.2.2.1
-      refine ⟨{ x with entry := ⟨x.entry.cand, (most (weigh s) - x.entry.cand.worth p socket) :: x.entry.loss⟩ } :: m,
-        .cons ⟨h.1, h.2.1, List.mem_map.mpr ⟨_, mem, rfl⟩, fun j a ha => ?_⟩ h1, by simp [h2, Choice.view], fun j => ?_, ?_⟩
-      · cases j with
-        | zero =>
-          have := le_most mem
-          simp [new] at ha ⊢; omega
-        | succ j => simpa [new] using h.2.2.2 j a (by simpa [new] using ha)
-      · have := h3 j
-        simp only [List.map_cons, List.sum_cons, this, List.getD_cons_succ]
-      · simp only [List.map_cons, List.sum_cons, h4, List.getD_cons_zero]; omega
-  obtain ⟨m, h1, h2, h3, h4⟩ := key h.slots
-  refine ⟨m, h.change h2 (by simpa [Case.price, new, weigh, Function.comp_def] using h1) (fun j r hr => ?_) rfl rfl rfl⟩
-  simp only [Case.price, List.getElem?_take] at hr
-  split at hr
-  case isFalse => simp at hr
-  cases j with
-  | succ j => rw [h3]; exact h.room j r (by simpa using hr)
-  | zero =>
-    obtain ⟨G, g1, g2, g3⟩ := h.gather
-    have cover (x : Choice K) (hx : x ∈ l) : p.worth x.row ≤ x.entry.cand.worth p socket := by
-      obtain ⟨H, h5, h6, h7⟩ := S.covered (h.holds x hx)
-      have : p.worth x.row ≤ p.worth x.entry.cand.row + (H.map p.worth).sum := by
-        rw [← worth_sum, ← worth_add]
-        exact worth_mono hp fun i => by rw [Row.add_get, sum_get]; exact h7 i
-      have h8 := sum_le (f := p.worth) (g := fun _ => W.socket p) fun g hg => gem_worth (p := p) (h5 g hg)
-      rw [sum_const] at h8
-      have : W.socket p * H.length ≤ W.socket p * x.entry.cand.sockets := Int.mul_le_mul_of_nonneg_left (by omega) (by unfold World.socket; omega)
-      simp only [Cand.worth, socket]; omega
-    have h5 := duality hp (rows := l.map (·.row)) g1 g2 (by simpa [List.map_map, Function.comp_def] using g3)
-    have h6 := sum_le cover
-    rw [List.map_map] at h5
-    simp only [List.map_map, Function.comp_def, List.getElem?_cons_zero, Option.some.injEq] at hr h5
-    rw [h4]
-    have : (c.slots.map fun s => most (weigh s)).sum = (c.slots.map fun s => most (s.entries.map fun e => (e.cand.worth p (W.socket p), e))).sum := rfl
-    omega
+/-! ## The tree of cases -/
 
-/-! ## Wearing something -/
+/-- A choice of jewels that can't be enough. -/
+structure Known (K : Nat) where
+  base : Row K
+  free : Nat
 
-theorem Solves.put {c : Case K} {l worn extra} (h : Solves S c l worn extra) {k : Nat} {s : Slot K} {x : Choice K} (hs : c.slots[k]? = some s)
-    (hx : l[k]? = some x) : Solves S (c.put W k s x.entry) (l.eraseIdx k) ((x.entry.cand, x.row) :: worn) extra := by
-  obtain ⟨y, h1, h2, h3, -⟩ := h.slots.get hs
-  obtain rfl : x = y := by rw [hx] at h1; simpa using h1
-  have hxl := List.mem_of_getElem? hx
-  have sub {y} (hy : y ∈ l.eraseIdx k) : y ∈ l := List.mem_of_mem_eraseIdx hy
-  have room : ∀ (j : Nat) (r : Int), (minus c.room x.entry.loss)[j]? = some r → ((l.eraseIdx k).map fun x => x.entry.loss.getD j 0).sum ≤ r := fun j r hr => by
-    obtain ⟨a, b, h4, h5, rfl⟩ := minus_get hr
-    have := h.room j a h4
-    rw [sum_eraseIdx hx] at this
-    simp only [List.getD_eq_getElem?_getD, h5, Option.getD_some] at *
-    omega
-  refine ⟨trim_sound h3 room fun t _ y hy hty => ?_, fun y hy => h.known y (sub hy), fun y hy => h.holds y (sub hy), h.fits.sublist (List.eraseIdx_sublist ..),
-    by simp [Case.put, h.same], fun y hy => ?_, h.gems, ?_, S.fewer (fun y hy => ?_) h.agree, room, fun i => ?_⟩
-  · have := pairwise_eraseIdx (R := fun x y => BuildProof.fits x.rank x.entry.cand y.rank y.entry.cand) (fun x y h => by rw [fits_symm]; exact h) h.fits hx hy
-    rw [h2.1, hty.1, this, Bool.true_and]
-    match hc : W.clash (x.entry.cand :: c.worn) y.entry.cand with
-    | false => rfl
-    | true =>
-      refine absurd (S.fewer (fun z hz => ?_) h.agree) (S.clash hc)
-      simp only [List.mem_cons, List.mem_append, List.mem_map] at hz ⊢
-      rcases hz with rfl | rfl | hz
-      · exact .inl ⟨y, sub hy, rfl⟩
-      · exact .inl ⟨x, hxl, rfl⟩
-      · exact .inr hz
-  · rcases List.mem_cons.mp hy with rfl | hy
-    · exact h.holds x hxl
-    · exact h.wornHolds y hy
-  · have := h.free
-    simp only [Case.put, List.map_cons, List.sum_cons]; omega
-  · simp only [Case.put, List.mem_cons, List.mem_append, List.mem_map] at hy ⊢
-    rcases hy with ⟨z, hz, rfl⟩ | rfl | hy
-    · exact .inl ⟨z, sub hz, rfl⟩
-    · exact .inl ⟨x, hxl, rfl⟩
-    · exact .inr hy
-  · have := h.meets i
-    rw [sum_eraseIdx (f := (·.row[i])) hx] at this
-    simp only [Case.put, List.map_cons, List.sum_cons, Row.add_get] at *
-    omega
+/-- The tree of cases. Prices and choices of jewels come by number. -/
+inductive Tree where
+  /-- Use these prices, and go on with what they leave. -/
+  | price (i : Nat) (next : Tree)
+  /-- One tree for when slot `k` holds the piece `i`, and one for when it doesn't. -/
+  | wear (k i : Nat) (child next : Tree)
+  /-- The steps from here to the next one of these can be checked at the same time as those after it. -/
+  | fork (next : Tree)
+  /-- What the jewels have to bring is more than these can. -/
+  | use (i : Nat)
+  /-- Try all ways to fill the last open slot, with these prices. -/
+  | last (lanes : List Nat) (next : Tree)
+  /-- After `last`: the tree for one of the ways that the prices leave. -/
+  | set (ids : List Nat) (child next : Tree)
+  /-- Try all ways to fill the sockets of the `k`-th worn piece, with these prices. -/
+  | fill (k : Nat) (exact : Bool) (lanes : List Nat) (next : Tree)
+  /-- After `fill`: the tree for the first way that the prices leave. -/
+  | row (child next : Tree)
+  /-- Nothing is left. -/
+  | rest
 
-theorem next_none {c : Case K} {k : Nat} {s : Slot K} (hs : c.slots[k]? = some s) {L : List (Entry K)} (hn : c.next W k s L = none)
-    {l worn extra} (h : Solves S c l worn extra) {x : Choice K} (hx : l[k]? = some x) (hL : x.entry ∈ L) : False := by
-  induction L with
-  | nil => simp at hL
-  | cons e L ih =>
-    unfold Case.next at hn
-    split at hn
-    · next he =>
-      rcases List.mem_cons.mp hL with rfl | hL
-      · obtain ⟨d, h1, -⟩ := (h.put hs hx).settle
-        rw [he] at h1; simp at h1
-      · exact ih hn hL
-    · simp at hn
+/-- What a tree has to show. -/
+inductive Job (K : Nat) where
+  /-- This case is closed. -/
+  | case (c : Case K)
+  /-- This case, without open slots, is closed with each of these sets in addition. -/
+  | sets (c : Case K) (l : List (List Nat))
+  /-- The same for what a piece can bring. -/
+  | rows (c : Case K) (l : List (Row K))
 
-theorem next_some {c : Case K} {k : Nat} {s : Slot K} (hs : c.slots[k]? = some s) {L L' : List (Entry K)} {d : Case K} (hn : c.next W k s L = some (d, L'))
-    (closed : Closed S d) {l worn extra} (h : Solves S c l worn extra) {x : Choice K} (hx : l[k]? = some x) (hL : x.entry ∈ L) : x.entry ∈ L' := by
-  induction L with
-  | nil => simp at hL
-  | cons e L ih =>
-    unfold Case.next at hn
-    split at hn
-    · next he =>
-      rcases List.mem_cons.mp hL with rfl | hL
-      · obtain ⟨d, h1, -⟩ := (h.put hs hx).settle
-        rw [he] at h1; simp at h1
-      · exact ih hn hL
-    · next he =>
-      simp only [Option.some.injEq, Prod.mk.injEq] at hn
-      obtain ⟨rfl, rfl⟩ := hn
-      rcases List.mem_cons.mp hL with rfl | hL
-      · obtain ⟨d, h1, h2⟩ := (h.put hs hx).settle
-        rw [he] at h1; simp only [Option.some.injEq] at h1; subst h1
-        exact absurd h2 (closed _ _ _)
-      · exact hL
+/-- `c` with these pieces, where nothing is open any more. -/
+def Case.leaf (W : World K) (c : Case K) (ids : List Nat) : Case K := ⟨ids.foldl (fun b i => b.add (W.row i)) c.base, ids ++ c.worn, [], []⟩
 
-/-- What a slot can hold in a case with a solution. -/
-theorem Solves.at {c : Case K} {l worn extra} (h : Solves S c l worn extra) {k : Nat} {s : Slot K} (hs : c.slots[k]? = some s) :
-    ∃ x, l[k]? = some x ∧ Has s x ∧ ∀ L, x.entry ∈ L → Solves S (c.keep k s L) l worn extra := by
-  obtain ⟨x, h1, h2, -, h4⟩ := h.slots.get hs
-  exact ⟨x, h1, h2, fun L hL => h.slots_to (h4 _ ⟨h2.1, h2.2.1, hL, h2.2.2.2⟩)⟩
+def pickLanes (all : Array (Thunk (Lane K))) (l : List Nat) : List (Lane K) := l.filterMap fun i => all[i]?.map (·.get)
 
-/-! ## Cases without open slots -/
+/-- Which steps to check: all of them, only those before the next `fork`, or only those from there on. -/
+inductive Share | all | before | after
 
-theorem Along.nil_left {R : α → β → Prop} {m} (h : Along R [] m) : m = [] := by cases h; rfl
+@[noinline] def andTask (a : Task Bool) (b : Unit → Bool) : Bool := b () && a.get
+/-- Both of these. They are worked out at the same time. -/
+@[noinline] def both (a b : Unit → Bool) : Bool := andTask (Task.spawn a) b
 
-theorem Solves.empty {c : Case K} {l worn extra} (h : Solves S c l worn extra) (hs : c.slots = []) : l = [] := by
-  have := h.slots; rw [hs] at this; exact this.nil_left
+/-- Goes through a tree. `true`: every case is closed. Those of the steps `before` and `after` both have to say so. -/
+def check (W : World K) (lanes : Array (Thunk (Lane K))) (known : Array (Known K)) : Tree → Share → Job K → Bool
+  | .fork _, .before, _ => true
+  | .fork next, _, j => both (fun _ => check W lanes known next .before j) (fun _ => check W lanes known next .after j)
+  | .price i next, m, .case c => match lanes[i]? with
+    | none => false
+    | some x => match (c.price W x.get).bind fun c => (c.tighten none).settle with
+      | none => true
+      | some c => check W lanes known next m (.case c)
+  | .wear k i child next, m, .case c => match c.slots[k]? with
+    | none => false
+    | some s =>
+      let one (_ : Unit) : Bool := match findPlace s.ids i 0 with
+        | none => true
+        | some q => match (c.wear W k s i q).settle with
+          | none => true
+          | some d => check W lanes known child .all (.case d)
+      (match m with | .after => true | _ => one ()) && match (c.skip k s i).settle with
+        | none => true
+        | some d => check W lanes known next m (.case d)
+  | _, .after, _ => true
+  | .use i, _, .case c => match known[i]? with
+    | none => false
+    | some x => c.slots.isEmpty && (W.round c.base).atMost x.base && (c.worn.map (W.sockets.getD · 0)).sum ≤ x.free
+  | .last l next, _, .case c => match c.slots with
+    | [s] => check W lanes known next .all (.sets c (c.sets W s (pickLanes lanes l)))
+    | _ => false
+  | .set ids child next, _, .sets c l => check W lanes known child .all (.case (c.leaf W ids)) && check W lanes known next .all (.sets c (l.filter (· ≠ ids)))
+  | .fill k exact l next, _, .case c => c.slots.isEmpty && match c.worn[k]? with
+    | none => false
+    | some i =>
+      let c := { c with base := c.base.sub (W.row i), worn := c.worn.eraseIdx k }
+      let l := pickLanes lanes l
+      check W lanes known next .all (.rows c ((W.fill exact i (l.map fun x => (x.over W c.base c.worn, x))).filter fun r => !closes W l (c.base.add r) c.worn))
+  | .row child next, _, .rows c l => match l with
+    | [] => true
+    | r :: l => check W lanes known child .all (.case { c with base := c.base.add r }) && check W lanes known next .all (.rows c l)
+  | .rest, _, .sets _ l => l.isEmpty
+  | .rest, _, .rows _ l => l.isEmpty
+  | _, _, _ => false
 
-theorem Solves.leaf {c : Case K} {l worn extra} (h : Solves S c l worn extra) {x : Choice K} (hl : l = [x]) :
-    Solves S (c.leaf x.entry.cand) [] ((x.entry.cand, x.row) :: worn) extra := by
-  subst hl
-  refine ⟨.nil, by simp, by simp, .nil, by simp [Case.leaf, h.same], fun y hy => ?_, h.gems, ?_, h.agree, by simp [Case.leaf], fun i => ?_⟩
-  · rcases List.mem_cons.mp hy with rfl | hy
-    · exact h.holds x (by simp)
-    · exact h.wornHolds y hy
-  · have := h.free
-    simp only [Case.leaf, List.map_cons, List.sum_cons]; omega
-  · have := h.meets i
-    simp only [Case.leaf, List.map_cons, List.sum_cons, List.map_nil, List.sum_nil, Row.add_get] at *
-    omega
+/-! ## Jewels only -/
 
-/-- The worn piece `p`, which brings `r`, is replaced by something that brings at least as much and has no sockets. -/
-theorem Solves.refill {c : Case K} {worn extra} (h : Solves S c [] worn extra) {k : Nat} {p : Cand K} {r q : Row K} (hk : worn[k]? = some (p, r))
-    (hq : ∀ i : Fin K, r[i] ≤ q[i]) : Solves S ((c.without k p).leaf (full q)) [] ((full q, q) :: worn.eraseIdx k) extra := by
-  have hc : c.worn = worn.map (·.1) := h.same.symm
-  refine ⟨.nil, by simp, by simp, .nil, by simp [Case.leaf, Case.without, hc, map_eraseIdx], fun y hy => ?_, h.gems, ?_, ?_, by simp [Case.leaf], fun i => ?_⟩
-  · rcases List.mem_cons.mp hy with rfl | hy
-    · exact S.whole q
-    · exact h.wornHolds y (List.mem_of_mem_eraseIdx hy)
-  · have := h.free
-    rw [sum_eraseIdx hk] at this
-    have h2 : 0 ≤ ((worn.eraseIdx k).map fun x => (x.1.sockets : Int)).sum := by
-      have := sum_le (l := worn.eraseIdx k) (f := fun _ => 0) (g := fun x => (x.1.sockets : Int)) fun _ _ => by omega
-      rw [sum_const] at this; omega
-    simp only [Case.leaf, Case.without, full, bare, List.map_cons, List.sum_cons] at *; omega
-  · refine S.whole_agree (S.fewer (fun y hy => ?_) h.agree)
-    simp only [Case.without, List.map_nil, List.nil_append] at hy ⊢
-    exact List.mem_of_mem_eraseIdx hy
-  · have := h.meets i
-    have := hq i
-    rw [sum_eraseIdx (f := (·.1.row[i])) hk, sum_eraseIdx (f := (·.2[i])) hk] at *
-    simp only [Case.leaf, Case.without, full, bare, List.map_cons, List.sum_cons, List.map_nil, List.sum_nil, Row.add_get, Row.sub_get] at *
-    omega
+/-- One more rule for jewels: how many times `a / b` they bring of the rule `j`, each of them rounded up, is at least what is
+missing of that, rounded up. `price`: what this is worth. -/
+structure Count (K : Nat) where
+  rule : Fin K
+  a : Int
+  b : Int
+  price : Int
 
-/-- A lane with the right numbers. -/
-def Lane.Good (W : World K) (l : Lane K) : Prop := (∀ i : Fin K, 0 ≤ l.price[i]) ∧ l = W.lane l.price
-
-/-- What a lane needs to close a case. -/
-theorem lane_sound {l : Lane K} (good : l.Good W) {base q : Row K} {free n : Nat} (h : l.over base free + l.price.worth q + l.socket * n < 0)
-    {G : List (Row K)} (hG : ∀ g ∈ G, g ∈ W.gems) (len : G.length ≤ free + n) :
-    ¬ ∀ i : Fin K, W.need[i] ≤ base[i] + q[i] + (G.map (·[i])).sum := fun meets => by
-  obtain ⟨g1, g2⟩ := good
-  have := duality g1 (rows := []) (base := base.add q) hG len (fun i => by rw [Row.add_get]; simpa using meets i)
-  rw [g2] at h
-  simp only [Lane.over, World.lane, worth_add, List.map_nil, List.sum_nil, Int.natCast_add, Int.mul_add] at *
-  omega
-
-/-- The lanes a job comes with say what they leave of its case. -/
-def Fine (W : World K) (c : Case K) (x : List (Int × Lane K)) : Prop := ∀ y ∈ x, y.2.Good W ∧ y.1 = y.2.over c.base c.free
-
-theorem pick_fine {lanes : Array (Lane K)} (good : ∀ l ∈ lanes, l.Good W) (c : Case K) (l : List Nat) : Fine W c (pickLanes lanes c l) := by
-  intro y hy
-  obtain ⟨i, -, h⟩ := List.mem_filterMap.mp hy
-  obtain ⟨x, h1, rfl⟩ := Option.map_eq_some_iff.mp h
-  exact ⟨good x (Array.mem_of_getElem? h1), rfl⟩
-
-theorem closes_sound {c : Case K} {x : List (Int × Lane K)} (fine : Fine W c x) {p : Cand K} (h : closes x p = true) {G : List (Row K)}
-    (hG : ∀ g ∈ G, g ∈ W.gems) (len : G.length ≤ c.free + p.sockets) : ¬ ∀ i : Fin K, W.need[i] ≤ c.base[i] + p.row[i] + (G.map (·[i])).sum := by
-  obtain ⟨y, h1, h2⟩ := List.any_eq_true.mp h
-  obtain ⟨h3, h4⟩ := fine y h1
-  simp only [Cand.worth] at h2
-  have h2 := of_decide_eq_true h2
-  exact lane_sound h3 (by omega) hG len
-
-theorem closes_leaf {c : Case K} {x : List (Int × Lane K)} (fine : Fine W c x) {p : Cand K} (h : closes x p = true) : Closed S (c.leaf p) := by
-  intro l worn extra hs
-  obtain rfl := hs.empty rfl
-  obtain ⟨G, h1, h2, h3⟩ := hs.gather
-  exact closes_sound fine h h1 h2 fun i => by
-    have := h3 i
-    simp only [Case.leaf, Row.add_get, List.map_nil, List.sum_nil] at this; omega
-
-theorem firstLeft_none {c : Case K} {x : List (Int × Lane K)} (fine : Fine W c x) {l : List (Cand K)} (h : firstLeft x l = none) :
-    ∀ p ∈ l, Closed S (c.leaf p) := by
-  induction l with
-  | nil => simp
-  | cons q l ih =>
-    unfold firstLeft at h
-    split at h
-    · next hq =>
-      intro p hp
-      rcases List.mem_cons.mp hp with rfl | hp
-      · exact closes_leaf fine hq
-      · exact ih h p hp
-    · simp at h
-
-theorem firstLeft_some {c : Case K} {x : List (Int × Lane K)} (fine : Fine W c x) {l m : List (Cand K)} {q : Cand K} (h : firstLeft x l = some (q, m))
-    (h1 : Closed S (c.leaf q)) (h2 : ∀ p ∈ m, Closed S (c.leaf p)) : ∀ p ∈ l, Closed S (c.leaf p) := by
-  induction l with
-  | nil => simp
-  | cons a l ih =>
-    unfold firstLeft at h
-    intro p hp
-    split at h
-    · next hq =>
-      rcases List.mem_cons.mp hp with rfl | hp
-      · exact closes_leaf fine hq
-      · exact ih h p hp
-    · simp only [Option.some.injEq, Prod.mk.injEq] at h
-      obtain ⟨rfl, rfl⟩ := h
-      rcases List.mem_cons.mp hp with rfl | hp
-      · exact h1
-      · exact h2 p hp
-
-/-! ## Known cases -/
-
-theorem covers_sound {k : Known K} {c : Case K} (h : k.covers c = true) (closed : Closed S (k.start W)) : Closed S c := by
-  intro l worn extra hs
-  simp only [Known.covers, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨h1, h2⟩, h3⟩ := h
-  obtain ⟨G, g1, g2, g3⟩ := hs.gather
-  refine closed (l.map fun x => { x with entry := ⟨x.entry.cand, []⟩ }) [] G
-    ⟨?_, by simpa using hs.known, by simpa using hs.holds, by rw [List.pairwise_map]; exact hs.fits, rfl, by simp, g1, by simpa [Known.start] using Nat.le_trans g2 h2,
-      S.fewer (fun x hx => ?_) hs.agree, by simp [Known.start], fun i => ?_⟩
-  · simp only [Known.start, ← h1, List.map_map]
-    refine Along.map (R := Has) _ _ (hs.slots.imp fun s _ x hx h => ⟨h.1, h.2.1, ?_, by simp [Over]⟩)
-    show _ ∈ W.entries s.group
-    rw [h.2.1]; exact hs.known x hx
-  · simp only [Known.start, List.append_nil, List.map_map, List.mem_map, Function.comp_apply, List.mem_append] at hx ⊢
-    exact .inl hx
-  · have := g3 i
-    have := atMost_iff.mp h3 i
-    simp only [Known.start, List.map_nil, List.sum_nil, List.map_map, Function.comp_def]
-    omega
-
-/-- Nothing open: then it is about jewels only. -/
-theorem closed_gems {k : Known K} (hs : k.slots = []) (h : ∀ G : List (Row K), (∀ g ∈ G, g ∈ W.gems) → G.length ≤ k.free →
-    ¬ ∀ i : Fin K, W.need[i] ≤ k.base[i] + (G.map (·[i])).sum) : Closed S (k.start W) := by
-  intro l worn extra hl
-  obtain rfl := hl.empty (by simp [Known.start, hs])
-  obtain ⟨G, g1, g2, g3⟩ := hl.gather
-  exact h G g1 g2 fun i => by simpa [Known.start] using g3 i
-
-/-! ## The tree -/
-
-def Job.Closed (S : Sound W) : Job K → Prop
-  | .case c => BuildProof.Closed S c
-  | .each c l _ => ∀ p ∈ l, BuildProof.Closed S (c.leaf p)
-
-def Job.Fine (W : World K) : Job K → Prop
-  | .case _ => True
-  | .each c _ x => BuildProof.Fine W c x
-
-theorem check_sound (S : Sound W) {lanes : Array (Lane K)} (good : ∀ l ∈ lanes, l.Good W) {known : Array (Known K)}
-    (hk : ∀ k ∈ known, Closed S (k.start W)) : ∀ {t : Tree K} {j : Job K}, j.Fine W → check W lanes known t j = true → j.Closed S
-  | .price p next, .case c, _, h => by
-    simp only [check, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
-    obtain ⟨hp, h⟩ := h
-    intro l worn extra hs
-    obtain ⟨m, hm⟩ := hs.price (fun i => hp i (List.mem_finRange i))
-    refine closed_of_settle (fun d hd => ?_) m worn extra hm.tighten
-    rw [hd] at h
-    exact check_sound S good hk (j := .case d) trivial h
-  | .wear k child next, .case c, _, h => by
-    simp only [check] at h
-    split at h
-    · simp at h
-    next s hk' =>
-    intro l worn extra hs
-    obtain ⟨x, h1, h2, h3⟩ := hs.at hk'
-    split at h
-    · next hn => exact next_none hk' hn hs h1 h2.2.2.1
-    · next d L hn =>
-      simp only [Bool.and_eq_true] at h
-      exact check_sound S good hk (j := .case _) trivial h.2 l worn extra (h3 L (next_some hk' hn (check_sound S good hk (j := .case d) trivial h.1) hs h1 h2.2.2.1))
-  | .done k, .case c, _, h => by
-    simp only [check] at h
-    split at h
-    · simp at h
-    next s hk' =>
-    intro l worn extra hs
-    obtain ⟨x, h1, h2, -⟩ := hs.at hk'
-    exact next_none hk' (Option.isNone_iff_eq_none.mp h) hs h1 h2.2.2.1
-  | .use i, .case c, _, h => by
-    simp only [check] at h
-    split at h
-    · simp at h
-    next x hx => exact covers_sound h (hk x (Array.mem_of_getElem? hx))
-  | .last l next, .case c, _, h => by
-    simp only [check] at h
-    split at h
-    · next s hs' =>
-      have closed := check_sound S good hk (j := .each c _ _) (pick_fine good c l) h
-      intro m worn extra hs
-      have := hs.slots
-      rw [hs'] at this
-      cases this with
-      | cons h1 h2 =>
-        obtain rfl := h2.nil_left
-        exact closed _ (List.mem_map_of_mem h1.2.2.1) _ _ _ (hs.leaf rfl)
-    · simp at h
-  | .fill k exact l next, .case c, _, h => by
-    simp only [check, Bool.and_eq_true] at h
-    obtain ⟨h0, h⟩ := h
-    split at h
-    · simp at h
-    next p hp =>
-    have fine := pick_fine good (c.without k p) l
-    have closed := check_sound S good hk (j := .each (c.without k p) _ _) fine h
-    intro m worn extra hs
-    obtain rfl := hs.empty (List.isEmpty_iff.mp h0)
-    rw [← hs.same, List.getElem?_map, Option.map_eq_some_iff] at hp
-    obtain ⟨⟨p, r⟩, hk', rfl⟩ := hp
-    rcases S.fill (exact := exact) (prune := fun r n => closes (pickLanes lanes (c.without k p) l) (bare n r)) (hs.wornHolds _ (List.mem_of_getElem? hk'))
-      with ⟨q, h1, h2⟩ | ⟨q, n, G, h1, h2, h3, h4⟩
-    · exact closed _ (List.mem_map_of_mem h1) _ _ _ (hs.refill hk' h2)
-    · obtain ⟨H, h5, h6, h7⟩ := worn_gems S (worn := worn.eraseIdx k) fun x hx => hs.wornHolds x (List.mem_of_mem_eraseIdx hx)
-      refine closes_sound fine h1 (G := extra ++ H ++ G) (fun g hg => ?_) ?_ fun i => ?_
-      · simp only [List.mem_append] at hg
-        rcases hg with (hg | hg) | hg
-        · exact hs.gems g hg
-        · exact h5 g hg
-        · exact h2 g hg
-      · have := hs.free
-        rw [sum_eraseIdx hk'] at this
-        simp only [Case.without, bare, List.length_append] at *; omega
-      · have := hs.meets i
-        have := h7 i
-        have := h4 i
-        rw [sum_eraseIdx (f := (·.1.row[i])) hk', sum_eraseIdx (f := (·.2[i])) hk'] at *
-        simp only [Case.without, bare, Row.sub_get, List.map_append, List.sum_append, List.map_nil, List.sum_nil] at *
-        omega
-  | .one child next, .each c l x, fine, h => by
-    simp only [check] at h
-    split at h
-    · next hn => exact firstLeft_none fine hn
-    · next p m hn =>
-      simp only [Bool.and_eq_true] at h
-      exact firstLeft_some fine hn (check_sound S good hk (j := .case (c.leaf p)) trivial h.1) (check_sound (j := .each c m x) S good hk fine h.2)
-  | .rest, .each c l x, fine, h => by
-    simp only [check] at h
-    exact firstLeft_none fine (Option.isNone_iff_eq_none.mp h)
-
-/-! ## Jewels only
-
-When everything is worn, what is left is a choice of jewels. The number of prices this takes is small, and there are few
-different cases, so these trees look at the jewels again at every step. -/
+def Count.of (c : Count K) (x : Int) : Int := -((-x * c.b) / c.a)
+def Count.fine (c : Count K) : Bool := 0 < c.a && 0 ≤ c.b && 0 ≤ c.price
 
 inductive Gems (K : Nat) where
   /-- Use these prices, and go on with the jewels they leave. -/
-  | price (p : Row K) (next : Gems K)
-  /-- Builds with this jewel, and builds without it. -/
+  | price (p : Row K) (counts : List (Count K)) (next : Gems K)
+  /-- Choices with this jewel, and choices without it. -/
   | gem (i : Nat) (yes no : Gems K)
   /-- Nothing is left to do. -/
   | stop
 
-def checkGems (need : Row K) : Gems K → Row K → Nat → List (Row K) → Bool
-  | .price p next, base, free, gems =>
-    let l := gems.map fun g => (p.worth g, g)
+/-- What jewels are worth, or what is missing. -/
+def worthOf (p : Row K) (counts : List (Count K)) (x : Row K) : Int := p.worth x + (counts.map fun c => c.price * c.of x[c.rule]).sum
+
+def checkGems (W : World K) : Gems K → Row K → Nat → List (Row K) → Bool
+  | .price p counts next, base, free, gems =>
+    let base := W.round base
+    let l := gems.map fun g => (worthOf p counts g, g)
     let socket := max 0 (most l)
-    let room := p.worth base + socket * free - p.worth need
-    (List.finRange K).all (fun i => 0 ≤ p[i]) &&
-      if room < 0 then true else checkGems need next base free ((l.filter fun x => socket - x.1 ≤ room).map (·.2))
+    let room := socket * free - worthOf p counts (W.need.sub base)
+    (List.finRange K).all (fun i => 0 ≤ p[i]) && counts.all (·.fine) &&
+      if room < 0 then true else checkGems W next base free ((l.filter fun x => socket - x.1 ≤ room).map (·.2))
   | .gem i yes no, base, free, gems => match gems[i]? with
     | none => false
-    | some g => (free = 0 || checkGems need yes (base.add g) (free - 1) gems) && checkGems need no base free (gems.eraseIdx i)
+    | some g => (free = 0 || checkGems W yes (base.add g) (free - 1) gems) && checkGems W no base free (gems.eraseIdx i)
   | .stop, _, _, _ => false
-
-theorem checkGems_sound {need : Row K} {t : Gems K} {base : Row K} {free : Nat} {gems : List (Row K)} (h : checkGems need t base free gems = true) :
-    ∀ G : List (Row K), (∀ g ∈ G, g ∈ gems) → G.length ≤ free → ¬ ∀ i : Fin K, need[i] ≤ base[i] + (G.map (·[i])).sum := by
-  induction t generalizing base free gems with
-  | stop => simp [checkGems] at h
-  | price p next ih =>
-    simp only [checkGems, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
-    obtain ⟨hp, h⟩ := h
-    generalize hs : max 0 (most (gems.map fun g => (p.worth g, g))) = socket at h
-    intro G hG len meets
-    have h1 : p.worth need ≤ p.worth base + (G.map p.worth).sum := by
-      rw [← worth_sum, ← worth_add]
-      exact worth_mono (fun i => hp i (List.mem_finRange i)) fun i => by rw [Row.add_get, sum_get]; exact meets i
-    have h2 : ∀ g ∈ G, p.worth g ≤ socket := fun g hg => by
-      have := le_most (List.mem_map_of_mem (f := fun g => (p.worth g, g)) (hG g hg))
-      dsimp only at this; omega
-    have h3 := sum_le (f := p.worth) (g := fun _ => socket) h2
-    rw [sum_const] at h3
-    have h4 : socket * G.length ≤ socket * free := Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
-    split at h
-    · omega
-    · refine ih h G (fun g hg => ?_) len meets
-      have := gap_le (f := p.worth) (g := fun _ => socket) h2 hg
-      rw [sum_const] at this
-      exact List.mem_map.mpr ⟨(p.worth g, g), List.mem_filter.mpr ⟨List.mem_map_of_mem (f := fun g => (p.worth g, g)) (hG g hg), by simp only [decide_eq_true_eq]; omega⟩, rfl⟩
-  | gem i yes no ih1 ih2 =>
-    simp only [checkGems] at h
-    split at h
-    · simp at h
-    next g hi =>
-    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
-    obtain ⟨hy, hn⟩ := h
-    intro G hG len meets
-    by_cases hg : g ∈ G
-    · obtain ⟨j, hj⟩ := List.getElem?_of_mem hg
-      have hlt := (List.getElem?_eq_some_iff.mp hj).1
-      rcases hy with hy | hy
-      · omega
-      · refine ih1 hy (G.eraseIdx j) (fun x hx => hG x (List.mem_of_mem_eraseIdx hx)) ?_ fun k => ?_
-        · rw [List.length_eraseIdx, ite_eq_left hlt]; omega
-        · have := meets k
-          rw [sum_eraseIdx (f := (·[k])) hj] at this
-          rw [Row.add_get]; omega
-    · exact ih2 hn G (fun x hx => (mem_eraseIdx hi (hG x hx)).resolve_left fun e => hg (e ▸ hx)) len meets
-
-/-! ## One case after the other -/
-
-/-- How a known case is closed. -/
-inductive Step (K : Nat) where
-  | gems (t : Gems K)
-  | cases (t : Tree K)
-
-def Step.check (W : World K) (lanes : Array (Lane K)) (known : Array (Known K)) (k : Known K) : Step K → Bool
-  | .gems t => k.slots.isEmpty && checkGems W.need t k.base k.free W.gems
-  | .cases t => BuildProof.check W lanes known t (.case (k.start W))
-
-/-- Closes the cases of a list, where each can use those before it. `last`: what the closed cases have to show. -/
-def checkAll (W : World K) (lanes : Array (Lane K)) (last : Array (Known K) → Bool) : List (Known K × Step K) → Array (Known K) → Bool
-  | [], known => last known
-  | (k, s) :: l, known => s.check W lanes known k && checkAll W lanes last l (known.push k)
-
-theorem checkAll_sound (S : Sound W) {lanes : Array (Lane K)} (good : ∀ l ∈ lanes, l.Good W) {last : Array (Known K) → Bool} {l : List (Known K × Step K)}
-    {known : Array (Known K)} (hk : ∀ k ∈ known, Closed S (k.start W)) (h : checkAll W lanes last l known = true) :
-    ∃ known : Array (Known K), (∀ k ∈ known, Closed S (k.start W)) ∧ last known = true := by
-  induction l generalizing known with
-  | nil => exact ⟨known, hk, h⟩
-  | cons x l ih =>
-    obtain ⟨k, s⟩ := x
-    simp only [checkAll, Bool.and_eq_true] at h
-    refine ih (fun x hx => ?_) h.2
-    rcases Array.mem_push.mp hx with hx | rfl
-    · exact hk x hx
-    · match s with
-      | .gems t =>
-        simp only [Step.check, Bool.and_eq_true] at h
-        exact closed_gems (List.isEmpty_iff.mp h.1.1) (checkGems_sound h.1.2)
-      | .cases t => exact check_sound S good hk (j := .case _) trivial h.1
 
 end BuildProof

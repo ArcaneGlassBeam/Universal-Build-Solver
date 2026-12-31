@@ -168,18 +168,6 @@ theorem extra_there {d : Site} (h1 : d.imbued ≠ d.atlantean) (h2 : d.gilded �
               List.sum_cons, List.sum_nil, lowOf_zero, someOf_zero, Part.of_lo, Part.of_n, modifierStats]
             simp [lowOf_zero, someOf_zero]
 
-/-! ## The search through all pieces -/
-
-def groupOf (it : Item) : Group := match it.kind with
-  | .chest => .chest
-  | .legs => .legs
-  | .shield => .shield
-  | .accessory => match it.sub with
-    | .amulet => .amulet
-    | .helmet => .helmet
-    | .plain => .other
-
-
 /-! ## What Atlantean gives
 
 The gift is the first stat in the site's order that is still missing. The item and the enchant decide some of that. For
@@ -276,12 +264,39 @@ theorem gift_choice {base enchant : Stats} {ks : List (Stat → Int)} {order : L
 
 /-! ## The search through all pieces -/
 
-/-- The prices of the first step, together with what a socket and the best piece of each group are worth at most, and how
-far a piece can be from the best of its group. -/
+/-- What class gear asks of the player: this magic or fighting style, or none at all. -/
+structure Ability where
+  magic : Option Nat
+  style : Option Nat
+  noMagic : Bool
+  noStyle : Bool
+  deriving DecidableEq
+
+/-- How a piece is put together, before it gets any jewels. -/
+structure Make (K : Nat) where
+  kind : Kind
+  item : Nat
+  level : Nat
+  enchant : Option Nat
+  modifier : Option Nat
+  faction : Option Nat
+  /-- Pieces with the same key can't be worn together, unless it is 0. -/
+  key : Nat
+  ability : Option Ability
+  sockets : Nat
+  row : Row K
+  /-- Each of these stats has to come from a jewel, or Atlantean would give something else. -/
+  needs : List Stat
+  /-- And this one must not. -/
+  avoid : Option Stat
+
+/-- The prices of the first step, together with what a socket, the jewels of a piece, and the pieces that go in the same
+slot are worth at most, and how far a piece can be from that. -/
 structure First (K : Nat) where
   price : Row K
   socket : Int
-  top : Group → Int
+  jewels : Nat → List Stat → Option Stat → Int
+  top : Kind → Nat → Int
   slack : Int
 
 variable {K : Nat}
@@ -308,51 +323,63 @@ theorem quick (even : Stat → Bool) (rules : Vector Rule K) {price : Row K} (hp
   simp only [pieceRow, Row.add, Fin.getElem_fin, Vector.getElem_map, Vector.getElem_zipWith, Int.mul_add] at *
   omega
 
-def Make.worth (price : Row K) (socket : Int) (m : Make K) : Int := price.worth m.row + socket * m.sockets
-
 def abilityOf (it : Item) : Option Ability :=
   let a : Ability := ⟨it.magic, it.style, it.gear = .arcanium && it.template, it.gear = .strength && it.template⟩
   if a = ⟨none, none, false, false⟩ then none else some a
 
-/-- All ways to put `it`, which has this number, together at one level that are not too far from the best piece of the
-group. `none` if a number is too large for the rounding bounds. -/
-def scanItem (d : Site) (even : Stat → Bool) (rules : Vector Rule K) (first : First K) (sh : Shared) (enchants : List Charm) (item : Nat) (it : Item) :
-    List (Option (Group × Make K)) :=
+/-- Only one amulet and one helmet can be worn, and nothing twice. -/
+def keyOf (it : Item) : Nat := if it.kind = .accessory then match it.sub with
+  | .amulet => 1
+  | .helmet => 2
+  | .plain => it.family + 3 else 0
+
+/-- All ways to put `it`, which has this number, together at one level that are not too far from the best pieces.
+`enchants`: with what they are worth. `best`: the most of that. `none` if a number is too large for the rounding bounds. -/
+def scanItem (d : Site) (even : Stat → Bool) (rules : Vector Rule K) (first : First K) (sh : Shared) (enchants : List (Int × Charm)) (best : Int) (item : Nat) (it : Item) :
+    List (Option (Make K)) :=
   let stats := Vector.ofFn (itemStat d it sh.level d.spiritMax)
   let base := Part.of fun s => stats[s]
   let imbued := Part.of (imbuedStat d (fun s => stats[s]) sh.level)
   if base.small && imbued.small && it.sockets < 9 then
-    let least := first.top (groupOf it) - first.slack
-    let best := most (enchants.map fun e => (enchantWorth rules first.price e.part, e))
+    let key := keyOf it
+    let ability := abilityOf it
+    let least := first.top it.kind key - first.slack
     (extras d sh it imbued).flatMap fun x =>
       let p := base.add x.part
       let sockets := it.sockets + x.sockets
-      if restWorth rules first.price item p + best + unit * (first.socket * sockets) < unit * least then [] else
-      enchants.flatMap fun e =>
-        if x.gift.isSome && e.removes then [] else
+      let rest := restWorth rules first.price item p + unit * (first.socket * sockets - least)
+      if rest + best < 0 then [] else
+      enchants.flatMap fun y =>
+        let e := y.2
+        if rest + y.1 < 0 || x.gift.isSome && e.removes then [] else
         let row := pieceRow even rules item (p.add e.part)
-        if first.price.worth row + first.socket * sockets < least then [] else
-        let make (needs : List Stat) (avoid : Option Stat) : Option (Group × Make K) :=
-          some (groupOf it, ⟨item, sh.level, e.number, x.modifier, x.faction, it.family, abilityOf it, sockets, row, needs, avoid⟩)
+        let worth := first.price.worth row
+        if worth + first.socket * sockets < least then [] else
+        let make (needs : List Stat) (avoid : Option Stat) : Option (Make K) :=
+          some ⟨it.kind, item, sh.level, e.number, x.modifier, x.faction, key, ability, sockets, row, needs, avoid⟩
         match x.gift with
         | none => [make [] none]
-        | some g => ((giftChoices base e.part d.missingOrder []).filter (·.1 = g)).map fun c => make c.2.1 c.2.2
+        | some g => ((giftChoices base e.part d.missingOrder []).filter fun c => c.1 = g && least ≤ worth + first.jewels sockets c.2.1 c.2.2).map fun c => make c.2.1 c.2.2
   else [none]
 
 /-- Can the item have this level? -/
 def levelOk (d : Site) (it : Item) (level : Nat) : Bool :=
   it.minLevel ≤ d.level && (level = it.minLevel || level % 10 = 0 && it.minLevel ≤ level && level ≤ topLevel d it)
 
-/-- The same for all items and levels. -/
-def scan (d : Site) (a : Ask) (even : Stat → Bool) (rules : Vector Rule K) (first : First K) : List (Option (Group × Make K)) :=
-  let items := d.items.toList.zipIdx.filter fun x => (x.1.gear = .normal || a.classGear) && !a.ban.contains x.2 && (x.1.kind ≠ .shield || a.shields)
-  (List.range (max d.level 1 + 1)).flatMap fun level =>
+/-- The same for all items and levels. `ok`: which items can be part of a build? -/
+def scan (d : Site) (ok : Nat → Item → Bool) (even : Stat → Bool) (rules : Vector Rule K) (first : First K) : List (Option (Make K)) :=
+  let items := d.items.toList.zipIdx.filter fun x => ok x.2 x.1
+  let bare : Int × Charm := (0, ⟨none, false, .zero⟩)
+  let tasks := (List.range (max d.level 1 + 1)).map fun level => Task.spawn fun _ =>
     let items := items.filter (levelOk d ·.1 level)
     if items.isEmpty then [] else
     let sh := shared d level
-    if sh.fine then items.flatMap fun x =>
-      scanItem d even rules first sh (⟨none, false, .zero⟩ :: if x.1.kind = .shield then [] else sh.enchants) x.2 x.1
+    if sh.fine then
+      let enchants := bare :: sh.enchants.map fun e => (enchantWorth rules first.price e.part, e)
+      let best := most enchants
+      items.flatMap fun x => if x.1.kind = .shield then scanItem d even rules first sh [bare] 0 x.2 x.1 else scanItem d even rules first sh enchants best x.2 x.1
     else [none]
+  tasks.flatMap (·.get)
 
 /-! ## Nothing is left out -/
 
@@ -365,7 +392,8 @@ def slotRow (d : Site) (rules : Vector Rule K) (w : Worn) : Row K := rules.map f
 /-- `m` stands for the item, enchant, modifier and faction of `w`: with its jewels, it brings at least as much as `w` for every rule. -/
 structure Covers (d : Site) (rules : Vector Rule K) (w : Worn) (it : Item) (m : Make K) : Prop where
   same : slotRow d rules (m.worn w.jewels) = slotRow d rules w
-  family : m.family = it.family
+  kind : m.kind = it.kind
+  key : m.key = keyOf it
   ability : m.ability = abilityOf it
   sockets : w.jewels.length ≤ m.sockets
   rows : ∀ i : Fin K, (slotRow d rules w)[i] ≤ m.row[i] + (w.jewels.map fun j => (jewelRow rules (.ofFn (jewelTenths d j)))[i]).sum
@@ -437,19 +465,23 @@ theorem extras_small {d : Site} {level : Nat} (h : (shared d level).fine = true)
     · simpa [factionStats, givenStat, hf] using zero
   · exact Part.small_of (h4 _ (List.mem_map_of_mem (f := fun g => (g, Part.of (giftStats d level g))) hg)) s
 
+/-- Is this piece not too far from the best ones? -/
+def Close (first : First K) (m : Make K) : Prop := first.top m.kind m.key - first.slack ≤ first.price.worth m.row + first.socket * m.sockets ∧
+  first.top m.kind m.key - first.slack ≤ first.price.worth m.row + first.jewels m.sockets m.needs m.avoid
+
 theorem scanItem_spec {d : Site} {even : Stat → Bool} {rules : Vector Rule K} {first : First K} (hp : ∀ i : Fin K, 0 ≤ first.price[i])
     (h1 : d.imbued ≠ d.atlantean) (h2 : d.gilded ≠ d.atlantean) {it : Item} {w : Worn} (hi : d.items[w.item]? = some it)
-    {enchants : List Charm} (fine : (shared d w.level).fine = true)
+    {enchants : List (Int × Charm)} {best : Int} (fine : (shared d w.level).fine = true)
     (hes : ∀ s, Within 2048 (enchantPart d w s))
-    (he : ⟨w.enchant, (enchantOf d w).any (·.removesAtlantean), Part.of (enchantPart d w)⟩ ∈ enchants)
+    {v : Int} (he : (v, ⟨w.enchant, (enchantOf d w).any (·.removesAtlantean), Part.of (enchantPart d w)⟩) ∈ enchants)
+    (hv0 : enchantWorth rules first.price (Part.of (enchantPart d w)) ≤ v) (hv1 : v ≤ best)
     (hm : ∀ m ∈ w.modifier, m ∈ it.modifiers) (hf : ∀ f ∈ w.faction, f ∈ it.factions)
     (one : w.modifier.isSome → w.faction.isSome → w.modifier = some d.atlantean)
     (hs : w.jewels.length ≤ it.sockets + if w.modifier = some d.gilded then 1 else 0)
     (hj : ∀ j ∈ w.jewels, ∀ s, (-4096 ≤ jewelTenths d j s ∧ jewelTenths d j s ≤ 4096) ∧ (even s = true → jewelTenths d j s % 5 = 0) ∧
       (s ∈ d.missingOrder → 0 ≤ jewelTenths d j s))
-    (ok : none ∉ scanItem d even rules first (shared d w.level) enchants w.item it) :
-    ∃ m, Covers d rules w it m ∧ (first.top (groupOf it) - first.slack ≤ m.worth first.price first.socket →
-      some (groupOf it, m) ∈ scanItem d even rules first (shared d w.level) enchants w.item it) := by
+    (ok : none ∉ scanItem d even rules first (shared d w.level) enchants best w.item it) :
+    ∃ m, Covers d rules w it m ∧ (Close first m → some m ∈ scanItem d even rules first (shared d w.level) enchants best w.item it) := by
   obtain ⟨x, hx, hxg, xsame, xm1, xm2, xm3, hxs, hxp⟩ := extra_there h1 h2 hm hf one (imbuedStat d (itemStat d it w.level d.spiritMax) w.level)
     (gives := atlanteanGives d it w d.spiritMax) fun g hg => gives_spec hg
   have hv : (fun s : Stat => (Vector.ofFn (itemStat d it w.level d.spiritMax))[s]) = itemStat d it w.level d.spiritMax := by funext s; simp
@@ -467,7 +499,7 @@ theorem scanItem_spec {d : Site} {even : Stat → Bool} {rules : Vector Rule K} 
   have choice : ∃ c : List Stat × Option Stat, Asks (w.jewels.map (jewelTenths d)) c.1 c.2 ∧
       (match atlanteanGives d it w d.spiritMax with
         | none => c = ([], none)
-        | some g => (g, c) ∈ (giftChoices (.of (itemStat d it w.level d.spiritMax)) (.of (enchantPart d w)) d.missingOrder []).filter (·.1 = g)) := by
+        | some g => (g, c) ∈ giftChoices (.of (itemStat d it w.level d.spiritMax)) (.of (enchantPart d w)) d.missingOrder []) := by
     match hg : atlanteanGives d it w d.spiritMax with
     | none => exact ⟨_, ⟨by simp, by simp⟩, rfl⟩
     | some g =>
@@ -485,7 +517,7 @@ theorem scanItem_spec {d : Site} {even : Stat → Bool} {rules : Vector Rule K} 
         congr 1
         funext s
         simp only [beforeEnchant, hmod, ite_false, List.map_map, Function.comp_def]
-      exact ⟨c.2, c2, List.mem_filter.mpr ⟨by rw [← e]; exact c1, by simp⟩⟩
+      exact ⟨c.2, c2, by rw [← e]; exact c1⟩
   obtain ⟨c, asks, choice⟩ := choice
   generalize hbase : Part.of (itemStat d it w.level d.spiritMax) = base at *
   generalize he0 : Part.of (enchantPart d w) = e at *
@@ -531,8 +563,8 @@ theorem scanItem_spec {d : Site} {even : Stat → Bool} {rules : Vector Rule K} 
   have evens : ∀ s, even s = true → ∀ k ∈ w.jewels.map (jewelTenths d), k s % 5 = 0 := fun s h k hk => by
     obtain ⟨j, h', rfl⟩ := List.mem_map.mp hk
     exact (hj j h' s).2.1 h
-  refine ⟨⟨w.item, w.level, w.enchant, x.modifier, x.faction, it.family, abilityOf it, it.sockets + x.sockets,
-    pieceRow even rules w.item ((base.add x.part).add e), c.1, c.2⟩, ⟨?_, rfl, rfl, by simpa [hxs] using hs, fun i => ?_, asks, fun s => ?_⟩, fun worth => ?_⟩
+  refine ⟨⟨it.kind, w.item, w.level, w.enchant, x.modifier, x.faction, keyOf it, abilityOf it, it.sockets + x.sockets,
+    pieceRow even rules w.item ((base.add x.part).add e), c.1, c.2⟩, ⟨?_, rfl, rfl, rfl, by simpa [hxs] using hs, fun i => ?_, asks, fun s => ?_⟩, fun ⟨worth, near⟩ => ?_⟩
   · exact same_slot hi xsame xm1 xm2 xm3
   · have := slot_covered rules[i] within bounded evens (fun s => by simp [afterJewels]) few (fun s => (parts s).1) (fun s => (parts s).2)
     simp only [List.map_map, Function.comp_def] at this slot
@@ -543,18 +575,16 @@ theorem scanItem_spec {d : Site} {even : Stat → Bool} {rules : Vector Rule K} 
     rw [slot s]
     simp only [List.map_map, Function.comp_def] at this ⊢
     exact this.2.2.2
-  · refine List.mem_flatMap.mpr ⟨x, hx, ?_⟩
+  · dsimp only at worth near ⊢
+    refine List.mem_flatMap.mpr ⟨x, hx, ?_⟩
     have bound := quick even rules hp w.item (base.add x.part) e
-    have := le_most (List.mem_map_of_mem (f := fun e : Charm => (enchantWorth rules first.price e.part, e)) he)
-    dsimp only at this
-    unfold Make.worth at worth
-    dsimp only at worth
-    have near : ¬ restWorth rules first.price w.item (base.add x.part) + most (enchants.map fun e => (enchantWorth rules first.price e.part, e))
-        + unit * (first.socket * ((it.sockets + x.sockets : Nat) : Int)) < unit * (first.top (groupOf it) - first.slack) := by
+    generalize hl : first.top it.kind (keyOf it) - first.slack = least at *
+    have far : 0 ≤ restWorth rules first.price w.item (base.add x.part) + unit * (first.socket * ((it.sockets + x.sockets : Nat) : Int) - least) + v := by
       have := Int.mul_le_mul_of_nonneg_left worth (show 0 ≤ unit by decide)
       rw [Int.mul_add] at this
+      rw [Int.mul_sub]
       omega
-    rw [ite_eq_right near]
+    rw [ite_eq_right (by omega)]
     refine List.mem_flatMap.mpr ⟨_, he, ?_⟩
     have hat : ¬ (x.gift.isSome && (enchantOf d w).any (·.removesAtlantean)) = true := by
       rw [hxg]
@@ -562,14 +592,14 @@ theorem scanItem_spec {d : Site} {even : Stat → Bool} {rules : Vector Rule K} 
       | none => simp
       | some g => simpa using (gives_spec hg).2.2
     dsimp only
-    rw [ite_eq_right hat, ite_eq_right (by omega), hxg]
+    rw [ite_eq_right (by simp only [Bool.or_eq_true, decide_eq_true_eq, not_or]; exact ⟨by omega, hat⟩), ite_eq_right (by omega), hxg]
     match hg : atlanteanGives d it w d.spiritMax with
     | none =>
       rw [hg] at choice; dsimp only at choice
       rw [choice]; exact List.mem_cons_self
     | some g =>
       rw [hg] at choice
-      exact List.mem_map.mpr ⟨(g, c), choice, rfl⟩
+      exact List.mem_map.mpr ⟨(g, c), List.mem_filter.mpr ⟨choice, by simpa using near⟩, rfl⟩
 
 theorem levelOk_iff {d : Site} {it : Item} {level : Nat} : levelOk d it level = true ↔ LevelOk d it level := by
   simp [levelOk, LevelOk, and_assoc]
@@ -582,32 +612,43 @@ theorem level_le {d : Site} {it : Item} {level : Nat} (h : LevelOk d it level) :
     omega
 
 
+theorem worth_no_enchant (rules : Vector Rule K) (price : Row K) : enchantWorth rules price .zero = 0 := by
+  have : rules.map (·.raw .zero) = (.zero : Row K) := by
+    ext i hi
+    simp only [Vector.getElem_map, Rule.raw, rawTerm, Part.zero_lo, Part.zero_n]
+    have : ∀ l : List (Stat × Int), (l.map fun x => x.2 * if 0 ≤ x.2 then (0 : Int) + 0 else 0).sum = 0 := fun l => by
+      induction l with
+      | nil => rfl
+      | cons a l ih => simp only [List.map_cons, List.sum_cons, ih]; split <;> simp
+    rw [this]; simp [Row.zero]
+  unfold enchantWorth
+  rw [this, worth_zero]
+
 /-- For every piece that can be worn, `scan` has one that covers it, unless it is too far from the best ones. -/
-theorem scan_spec {d : Site} {a : Ask} {even : Stat → Bool} {rules : Vector Rule K} {first : First K} (hp : ∀ i : Fin K, 0 ≤ first.price[i])
-    (h1 : d.imbued ≠ d.atlantean) (h2 : d.gilded ≠ d.atlantean) (ok : none ∉ scan d a even rules first)
+theorem scan_spec {d : Site} {a : Ask} {allowed : Nat → Item → Bool} {even : Stat → Bool} {rules : Vector Rule K} {first : First K} (hp : ∀ i : Fin K, 0 ≤ first.price[i])
+    (h1 : d.imbued ≠ d.atlantean) (h2 : d.gilded ≠ d.atlantean) (ok : none ∉ scan d allowed even rules first)
     (hj : ∀ j, JewelOk d a j → ∀ s, (-4096 ≤ jewelTenths d j s ∧ jewelTenths d j s ≤ 4096) ∧ (even s = true → jewelTenths d j s % 5 = 0) ∧
       (s ∈ d.missingOrder → 0 ≤ jewelTenths d j s))
-    {w : Worn} {kind : Kind} (hw : WornOk d a kind w) (shield : kind = .shield → a.shields = true) :
-    ∃ it p, d.items[w.item]? = some it ∧ it.kind = kind ∧ Covers d rules w it p ∧
-      (first.top (groupOf it) - first.slack ≤ p.worth first.price first.socket → some (groupOf it, p) ∈ scan d a even rules first) := by
+    {w : Worn} {kind : Kind} (hw : WornOk d a kind w) (can : ∀ it, d.items[w.item]? = some it → allowed w.item it = true) :
+    ∃ it p, d.items[w.item]? = some it ∧ it.kind = kind ∧ Covers d rules w it p ∧ (Close first p → some p ∈ scan d allowed even rules first) := by
   obtain ⟨it, hi, hit⟩ := hw.item
   have hi : d.items[w.item]? = some it := hi
-  let items := d.items.toList.zipIdx.filter fun x => (x.1.gear = .normal || a.classGear) && !a.ban.contains x.2 && (x.1.kind ≠ .shield || a.shields)
+  let items := d.items.toList.zipIdx.filter fun x => allowed x.2 x.1
   have mem : (it, w.item) ∈ items.filter (levelOk d ·.1 w.level) := by
-    refine List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨?_, ?_⟩, levelOk_iff.mpr hit.level⟩
-    · rw [List.mk_mem_zipIdx_iff_getElem?]; simpa using hi
-    · have := hit.kind
-      have := hit.allowed
-      simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not]
-      refine ⟨⟨hit.gear, this⟩, ?_⟩
-      by_cases h : it.kind = .shield
-      · exact .inr (shield (by rw [← hit.kind, h]))
-      · exact .inl h
-  have scan_eq : scan d a even rules first = (List.range (max d.level 1 + 1)).flatMap fun level =>
+    refine List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨?_, can it hi⟩, levelOk_iff.mpr hit.level⟩
+    rw [List.mk_mem_zipIdx_iff_getElem?]; simpa using hi
+  let bare : Int × Charm := (0, ⟨none, false, .zero⟩)
+  let charms (level : Nat) := bare :: (shared d level).enchants.map fun e => (enchantWorth rules first.price e.part, e)
+  have scan_eq : scan d allowed even rules first = (List.range (max d.level 1 + 1)).flatMap fun level =>
     if (items.filter (levelOk d ·.1 level)).isEmpty then [] else
     if (shared d level).fine then (items.filter (levelOk d ·.1 level)).flatMap fun x =>
-      scanItem d even rules first (shared d level) (⟨none, false, .zero⟩ :: if x.1.kind = .shield then [] else (shared d level).enchants) x.2 x.1
-    else [none] := rfl
+      if x.1.kind = .shield then scanItem d even rules first (shared d level) [bare] 0 x.2 x.1
+      else scanItem d even rules first (shared d level) (charms level) (most (charms level)) x.2 x.1
+    else [none] := by
+    unfold scan
+    dsimp only
+    rw [List.flatMap_map]
+    rfl
   have level := List.mem_range.mpr (level_le hit.level)
   have there : ¬ (items.filter (levelOk d ·.1 w.level)).isEmpty = true := fun h => by
     rw [List.isEmpty_iff.mp h] at mem; simp at mem
@@ -618,37 +659,50 @@ theorem scan_spec {d : Site} {a : Ask} {even : Stat → Bool} {rules : Vector Ru
       rw [scan_eq]
       refine List.mem_flatMap.mpr ⟨w.level, level, ?_⟩
       rw [ite_eq_right there, ite_eq_right h]; simp
-  have sub (y) (hy : y ∈ scanItem d even rules first (shared d w.level) (⟨none, false, .zero⟩ :: if it.kind = .shield then [] else (shared d w.level).enchants) w.item it) :
-      y ∈ scan d a even rules first := by
-    rw [scan_eq]
-    refine List.mem_flatMap.mpr ⟨w.level, level, ?_⟩
-    rw [ite_eq_right there, ite_eq_left fine]
-    exact List.mem_flatMap.mpr ⟨(it, w.item), mem, hy⟩
-  obtain ⟨-, -, -, fe⟩ := extras_small fine
-  have none_part : enchantOf d w = none → Part.of (enchantPart d w) = .zero := fun h => Part.of_zero fun s => by simp [enchantPart, enchantGives, h]
-  have he : (⟨w.enchant, (enchantOf d w).any (·.removesAtlantean), Part.of (enchantPart d w)⟩ : Charm) ∈
-      ⟨none, false, Part.zero⟩ :: if it.kind = .shield then [] else (shared d w.level).enchants := by
-    match h : w.enchant with
-    | none =>
-      have : enchantOf d w = none := by simp [enchantOf, h]
-      rw [none_part this, this]; exact List.mem_cons_self
-    | some e =>
-      obtain ⟨h3, h4⟩ := hw.enchant e h
-      refine List.mem_cons_of_mem _ ?_
-      rw [ite_eq_right (by rw [hit.kind]; exact h4)]
-      refine List.mem_map.mpr ⟨e, List.mem_range.mpr h3, ?_⟩
-      simp only [enchantOf, h, Option.bind_some, Charm.mk.injEq, true_and]
-      congr 1; funext s
-      simp [enchantStats, enchantPart, enchantOf, h]
-  have small : ∀ e ∈ (⟨none, false, Part.zero⟩ : Charm) :: if it.kind = .shield then [] else (shared d w.level).enchants, e.part.small = true := by
-    intro e he
-    rcases List.mem_cons.mp he with rfl | he
-    · exact Vector.all_eq_true.mpr fun i hi => by simp [Part.zero]
-    · split at he
-      · simp at he
-      · exact fe e he
+  obtain ⟨enchants, best, sub, he⟩ : ∃ enchants best, (∀ y ∈ scanItem d even rules first (shared d w.level) enchants best w.item it, y ∈ scan d allowed even rules first) ∧
+      ∃ v, (v, (⟨w.enchant, (enchantOf d w).any (·.removesAtlantean), Part.of (enchantPart d w)⟩ : Charm)) ∈ enchants ∧
+        enchantWorth rules first.price (Part.of (enchantPart d w)) ≤ v ∧ v ≤ best ∧ (Part.of (enchantPart d w)).small = true := by
+    have sub (y) (hy : y ∈ if it.kind = .shield then scanItem d even rules first (shared d w.level) [bare] 0 w.item it
+        else scanItem d even rules first (shared d w.level) (charms w.level) (most (charms w.level)) w.item it) : y ∈ scan d allowed even rules first := by
+      rw [scan_eq]
+      refine List.mem_flatMap.mpr ⟨w.level, level, ?_⟩
+      rw [ite_eq_right there, ite_eq_left fine]
+      exact List.mem_flatMap.mpr ⟨(it, w.item), mem, hy⟩
+    have zero : Part.zero.small = true := Vector.all_eq_true.mpr fun i hi => by simp [Part.zero]
+    have plain (h : w.enchant = none) : (⟨w.enchant, (enchantOf d w).any (·.removesAtlantean), Part.of (enchantPart d w)⟩ : Charm) = ⟨none, false, .zero⟩ := by
+      have e : enchantOf d w = none := by simp [enchantOf, h]
+      have : Part.of (enchantPart d w) = .zero := Part.of_zero fun s => by simp [enchantPart, enchantGives, e]
+      rw [this, e, h]; rfl
+    by_cases hs : it.kind = .shield
+    · have h : w.enchant = none := by
+        match h : w.enchant with
+        | none => rfl
+        | some e => exact absurd (hit.kind ▸ hs) (hw.enchant e h).2
+      refine ⟨[bare], 0, fun y hy => sub y (by rw [ite_eq_left hs]; exact hy), 0, by rw [plain h]; exact List.mem_cons_self, ?_, Int.le_refl _, ?_⟩
+      · have := congrArg Charm.part (plain h); dsimp only at this; rw [this, worth_no_enchant]; exact Int.le_refl _
+      · have := congrArg Charm.part (plain h); dsimp only at this; rw [this]; exact zero
+    · refine ⟨charms w.level, most (charms w.level), fun y hy => sub y (by rw [ite_eq_right hs]; exact hy), enchantWorth rules first.price (Part.of (enchantPart d w)), ?_⟩
+      have key : (enchantWorth rules first.price (Part.of (enchantPart d w)), (⟨w.enchant, (enchantOf d w).any (·.removesAtlantean), Part.of (enchantPart d w)⟩ : Charm)) ∈ charms w.level ∧
+          (Part.of (enchantPart d w)).small = true := by
+        match h : w.enchant with
+        | none =>
+          have e := plain h
+          have := congrArg Charm.part e; dsimp only at this
+          rw [h] at e
+          rw [e, this, worth_no_enchant]
+          exact ⟨List.mem_cons_self, zero⟩
+        | some e =>
+          obtain ⟨h3, -⟩ := hw.enchant e h
+          have m : (⟨some e, (enchantOf d w).any (·.removesAtlantean), Part.of (enchantPart d w)⟩ : Charm) ∈ (shared d w.level).enchants := by
+            refine List.mem_map.mpr ⟨e, List.mem_range.mpr h3, ?_⟩
+            simp only [enchantOf, h, Option.bind_some, Charm.mk.injEq, true_and]
+            congr 1; funext s
+            simp [enchantStats, enchantPart, enchantOf, h]
+          exact ⟨List.mem_cons_of_mem _ (List.mem_map.mpr ⟨_, m, rfl⟩), (extras_small fine).2.2.2 _ m⟩
+      exact ⟨key.1, Int.le_refl _, le_most key.1, key.2⟩
+  obtain ⟨v, he, v0, v1, small⟩ := he
   obtain ⟨p, cover, there⟩ := scanItem_spec hp h1 h2 hi (rules := rules) (first := first) fine
-    (Part.small_of (small _ he)) he hit.modifier hit.faction hw.one hit.sockets
+    (Part.small_of small) he v0 v1 hit.modifier hit.faction hw.one hit.sockets
     (fun j h => hj j (hw.jewels j h)) (fun h => ok (sub _ h))
   exact ⟨it, p, hi, hit.kind, cover, fun h => sub _ (there h)⟩
 
